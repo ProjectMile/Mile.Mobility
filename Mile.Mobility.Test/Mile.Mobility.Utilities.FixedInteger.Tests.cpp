@@ -21,7 +21,8 @@ namespace
 {
     [[noreturn]] inline void Fail(
         std::string_view Message = {},
-        std::source_location const& Location = std::source_location::current())
+        std::source_location const& Location =
+        std::source_location::current())
     {
         std::fprintf(stderr, "Test failed: ");
         std::fwrite(Message.data(), 1, Message.size(), stderr);
@@ -38,13 +39,597 @@ namespace
     inline void Check(
         bool Condition,
         std::string_view Message = {},
-        std::source_location const& Location = std::source_location::current())
+        std::source_location const& Location =
+        std::source_location::current())
     {
         if (!Condition)
         {
             Fail(Message, Location);
         }
     }
+}
+
+namespace
+{
+    template <typename UnsignedType>
+    struct FixedIntegerTraits;
+
+    template <>
+    struct FixedIntegerTraits<MO_UINT8>
+    {
+        using SignedType = MO_INT8;
+        static constexpr unsigned int Bits = 8u;
+        static constexpr MO_UINT8 Sentinel = static_cast<MO_UINT8>(0xA5u);
+    };
+
+    template <>
+    struct FixedIntegerTraits<MO_UINT16>
+    {
+        using SignedType = MO_INT16;
+        static constexpr unsigned int Bits = 16u;
+        static constexpr MO_UINT16 Sentinel = static_cast<MO_UINT16>(0xA5A5u);
+    };
+
+    template <>
+    struct FixedIntegerTraits<MO_UINT32>
+    {
+        using SignedType = MO_INT32;
+        static constexpr unsigned int Bits = 32u;
+        static constexpr MO_UINT32 Sentinel =
+            static_cast<MO_UINT32>(0xA5A5A5A5u);
+    };
+
+    template <>
+    struct FixedIntegerTraits<MO_UINT64>
+    {
+        using SignedType = MO_INT64;
+        static constexpr unsigned int Bits = 64u;
+        static constexpr MO_UINT64 Sentinel =
+            static_cast<MO_UINT64>(0xA5A5A5A5A5A5A5A5ull);
+    };
+
+    template <typename UnsignedType>
+    constexpr UnsignedType NegativeOf(
+        UnsignedType Magnitude)
+    {
+        return static_cast<UnsignedType>(
+            static_cast<UnsignedType>(0) - Magnitude);
+    }
+
+    template <typename UnsignedType>
+    constexpr UnsignedType UnsignedMaximumOf()
+    {
+        return static_cast<UnsignedType>(
+            static_cast<UnsignedType>(0) - static_cast<UnsignedType>(1));
+    }
+
+    template <typename UnsignedType>
+    constexpr UnsignedType SignBitOf()
+    {
+        return static_cast<UnsignedType>(
+            static_cast<UnsignedType>(1) <<
+            (FixedIntegerTraits<UnsignedType>::Bits - 1u));
+    }
+
+    template <typename UnsignedType>
+    constexpr UnsignedType SignedMaximumOf()
+    {
+        return static_cast<UnsignedType>(
+            SignBitOf<UnsignedType>() - static_cast<UnsignedType>(1));
+    }
+
+    template <typename UnsignedType>
+    constexpr UnsignedType SignedMinimumOf()
+    {
+        return SignBitOf<UnsignedType>();
+    }
+
+    template <typename UnsignedType>
+    constexpr MO_INT64 DecodeSignedNarrow(
+        UnsignedType Value)
+    {
+        constexpr UnsignedType SignBit = SignBitOf<UnsignedType>();
+        if ((Value & SignBit) == 0)
+        {
+            return static_cast<MO_INT64>(Value);
+        }
+
+        UnsignedType const Magnitude = NegativeOf(Value);
+        return -static_cast<MO_INT64>(Magnitude);
+    }
+
+    template <typename UnsignedType>
+    constexpr UnsignedType EncodeSignedNarrow(
+        MO_INT64 Value)
+    {
+        if (Value >= 0)
+        {
+            return static_cast<UnsignedType>(static_cast<MO_UINT64>(Value));
+        }
+
+        MO_UINT64 const Magnitude = static_cast<MO_UINT64>(-Value);
+        return NegativeOf(static_cast<UnsignedType>(Magnitude));
+    }
+
+    struct Unsigned128Parts
+    {
+        MO_UINT64 High;
+        MO_UINT64 Low;
+    };
+
+    constexpr Unsigned128Parts MultiplyUnsigned64To128(
+        MO_UINT64 Left,
+        MO_UINT64 Right)
+    {
+        MO_UINT64 const LeftLow = Left & 0xFFFFFFFFull;
+        MO_UINT64 const LeftHigh = Left >> 32;
+        MO_UINT64 const RightLow = Right & 0xFFFFFFFFull;
+        MO_UINT64 const RightHigh = Right >> 32;
+
+        MO_UINT64 const Product0 = LeftLow * RightLow;
+        MO_UINT64 const Product1 = LeftLow * RightHigh;
+        MO_UINT64 const Product2 = LeftHigh * RightLow;
+        MO_UINT64 const Product3 = LeftHigh * RightHigh;
+
+        MO_UINT64 const Middle =
+            (Product0 >> 32) +
+            (Product1 & 0xFFFFFFFFull) +
+            (Product2 & 0xFFFFFFFFull);
+
+        Unsigned128Parts Result = {};
+        Result.High =
+            Product3 +
+            (Product1 >> 32) +
+            (Product2 >> 32) +
+            (Middle >> 32);
+        Result.Low = (Middle << 32) | (Product0 & 0xFFFFFFFFull);
+        return Result;
+    }
+
+    struct SignedMagnitude64
+    {
+        bool Negative;
+        MO_UINT64 Magnitude;
+    };
+
+    constexpr SignedMagnitude64 ToSignedMagnitude64(
+        MO_UINT64 Bits)
+    {
+        constexpr MO_UINT64 SignBit = SignBitOf<MO_UINT64>();
+        if ((Bits & SignBit) == 0)
+        {
+            return { false, Bits };
+        }
+
+        return { true, NegativeOf(Bits) };
+    }
+
+    MO_BOOL EncodeSignedMagnitude64(
+        MO_UINT64* Result,
+        bool Negative,
+        Unsigned128Parts Magnitude)
+    {
+        if (Magnitude.High != 0)
+        {
+            return MO_FALSE;
+        }
+
+        if (Magnitude.Low == 0)
+        {
+            *Result = 0;
+            return MO_TRUE;
+        }
+
+        if (!Negative)
+        {
+            if (Magnitude.Low > SignedMaximumOf<MO_UINT64>())
+            {
+                return MO_FALSE;
+            }
+
+            *Result = Magnitude.Low;
+            return MO_TRUE;
+        }
+
+        if (Magnitude.Low > SignedMinimumOf<MO_UINT64>())
+        {
+            return MO_FALSE;
+        }
+
+        *Result = NegativeOf(Magnitude.Low);
+        return MO_TRUE;
+    }
+
+    MO_BOOL CombineSignedMagnitudes64(
+        MO_UINT64* Result,
+        SignedMagnitude64 Left,
+        SignedMagnitude64 Right)
+    {
+        if (Left.Negative == Right.Negative)
+        {
+            MO_UINT64 const SumLow = Left.Magnitude + Right.Magnitude;
+            MO_UINT64 const Carry = (SumLow < Left.Magnitude) ? 1ull : 0ull;
+            return EncodeSignedMagnitude64(
+                Result,
+                Left.Negative,
+                { Carry, SumLow });
+        }
+
+        if (Left.Magnitude >= Right.Magnitude)
+        {
+            return EncodeSignedMagnitude64(
+                Result,
+                Left.Negative,
+                { 0ull, Left.Magnitude - Right.Magnitude });
+        }
+
+        return EncodeSignedMagnitude64(
+            Result,
+            Right.Negative,
+            { 0ull, Right.Magnitude - Left.Magnitude });
+    }
+
+    template <typename UnsignedType>
+    MO_BOOL ReferenceCheckedAddition(
+        UnsignedType* Result,
+        MO_BOOL Signed,
+        UnsignedType Left,
+        UnsignedType Right)
+    {
+        if constexpr (sizeof(UnsignedType) < sizeof(MO_UINT64))
+        {
+            if (!Signed)
+            {
+                MO_UINT64 const Wide =
+                    static_cast<MO_UINT64>(Left) +
+                    static_cast<MO_UINT64>(Right);
+                MO_UINT64 const Maximum =
+                    static_cast<MO_UINT64>(UnsignedMaximumOf<UnsignedType>());
+                if (Wide > Maximum)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = static_cast<UnsignedType>(Wide);
+                return MO_TRUE;
+            }
+
+            MO_INT64 const Wide =
+                DecodeSignedNarrow(Left) + DecodeSignedNarrow(Right);
+            MO_INT64 const Minimum =
+                -static_cast<MO_INT64>(SignBitOf<UnsignedType>());
+            MO_INT64 const Maximum =
+                static_cast<MO_INT64>(SignedMaximumOf<UnsignedType>());
+            if (Wide < Minimum || Wide > Maximum)
+            {
+                return MO_FALSE;
+            }
+
+            *Result = EncodeSignedNarrow<UnsignedType>(Wide);
+            return MO_TRUE;
+        }
+        else
+        {
+            if (!Signed)
+            {
+                MO_UINT64 const Sum = Left + Right;
+                if (Sum < Left)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = Sum;
+                return MO_TRUE;
+            }
+
+            return CombineSignedMagnitudes64(
+                Result,
+                ToSignedMagnitude64(Left),
+                ToSignedMagnitude64(Right));
+        }
+    }
+
+    template <typename UnsignedType>
+    MO_BOOL ReferenceCheckedSubtraction(
+        UnsignedType* Result,
+        MO_BOOL Signed,
+        UnsignedType Left,
+        UnsignedType Right)
+    {
+        if constexpr (sizeof(UnsignedType) < sizeof(MO_UINT64))
+        {
+            if (!Signed)
+            {
+                if (Left < Right)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = static_cast<UnsignedType>(Left - Right);
+                return MO_TRUE;
+            }
+
+            MO_INT64 const Wide =
+                DecodeSignedNarrow(Left) - DecodeSignedNarrow(Right);
+            MO_INT64 const Minimum =
+                -static_cast<MO_INT64>(SignBitOf<UnsignedType>());
+            MO_INT64 const Maximum =
+                static_cast<MO_INT64>(SignedMaximumOf<UnsignedType>());
+            if (Wide < Minimum || Wide > Maximum)
+            {
+                return MO_FALSE;
+            }
+
+            *Result = EncodeSignedNarrow<UnsignedType>(Wide);
+            return MO_TRUE;
+        }
+        else
+        {
+            if (!Signed)
+            {
+                if (Left < Right)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = Left - Right;
+                return MO_TRUE;
+            }
+
+            SignedMagnitude64 NegatedRight = ToSignedMagnitude64(Right);
+            if (NegatedRight.Magnitude != 0)
+            {
+                NegatedRight.Negative = !NegatedRight.Negative;
+            }
+
+            return CombineSignedMagnitudes64(
+                Result,
+                ToSignedMagnitude64(Left),
+                NegatedRight);
+        }
+    }
+
+    template <typename UnsignedType>
+    MO_BOOL ReferenceCheckedMultiplication(
+        UnsignedType* Result,
+        MO_BOOL Signed,
+        UnsignedType Left,
+        UnsignedType Right)
+    {
+        if constexpr (sizeof(UnsignedType) < sizeof(MO_UINT64))
+        {
+            if (!Signed)
+            {
+                MO_UINT64 const Wide =
+                    static_cast<MO_UINT64>(Left) *
+                    static_cast<MO_UINT64>(Right);
+                MO_UINT64 const Maximum =
+                    static_cast<MO_UINT64>(UnsignedMaximumOf<UnsignedType>());
+                if (Wide > Maximum)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = static_cast<UnsignedType>(Wide);
+                return MO_TRUE;
+            }
+
+            MO_INT64 const Wide =
+                DecodeSignedNarrow(Left) * DecodeSignedNarrow(Right);
+            MO_INT64 const Minimum =
+                -static_cast<MO_INT64>(SignBitOf<UnsignedType>());
+            MO_INT64 const Maximum =
+                static_cast<MO_INT64>(SignedMaximumOf<UnsignedType>());
+            if (Wide < Minimum || Wide > Maximum)
+            {
+                return MO_FALSE;
+            }
+
+            *Result = EncodeSignedNarrow<UnsignedType>(Wide);
+            return MO_TRUE;
+        }
+        else
+        {
+            if (!Signed)
+            {
+                Unsigned128Parts const Product =
+                    MultiplyUnsigned64To128(Left, Right);
+                if (Product.High != 0)
+                {
+                    return MO_FALSE;
+                }
+
+                *Result = Product.Low;
+                return MO_TRUE;
+            }
+
+            SignedMagnitude64 const SignedLeft = ToSignedMagnitude64(Left);
+            SignedMagnitude64 const SignedRight = ToSignedMagnitude64(Right);
+            Unsigned128Parts const Product = MultiplyUnsigned64To128(
+                SignedLeft.Magnitude,
+                SignedRight.Magnitude);
+            bool const Negative =
+                (SignedLeft.Negative != SignedRight.Negative);
+            return EncodeSignedMagnitude64(Result, Negative, Product);
+        }
+    }
+
+    template <typename UnsignedType>
+    typename FixedIntegerTraits<UnsignedType>::SignedType
+        ReferenceSequenceCompare(
+            UnsignedType Left,
+            UnsignedType Right)
+    {
+        using SignedType =
+            typename FixedIntegerTraits<UnsignedType>::SignedType;
+        constexpr UnsignedType HalfRange = SignBitOf<UnsignedType>();
+        constexpr UnsignedType MaxPositive = SignedMaximumOf<UnsignedType>();
+
+        UnsignedType const Difference =
+            static_cast<UnsignedType>(Left - Right);
+
+        if (Difference <= MaxPositive)
+        {
+            return static_cast<SignedType>(Difference);
+        }
+
+        if (Difference == HalfRange)
+        {
+            return static_cast<SignedType>(
+                -static_cast<SignedType>(MaxPositive) -
+                static_cast<SignedType>(1));
+        }
+
+        UnsignedType const Magnitude = NegativeOf(Difference);
+        return static_cast<SignedType>(-static_cast<SignedType>(Magnitude));
+    }
+
+    constexpr MO_BOOL SignedModes[] =
+    {
+        MO_FALSE,
+        MO_TRUE,
+    };
+
+    template <typename UnsignedType>
+    struct FixedIntegerSamples;
+
+    template <>
+    struct FixedIntegerSamples<MO_UINT16>
+    {
+        static constexpr MO_UINT16 Values[] =
+        {
+            0u,
+            1u,
+            2u,
+            3u,
+            7u,
+            127u,
+            128u,
+            180u,
+            181u,
+            182u,
+            255u,
+            256u,
+            257u,
+            2767u,
+            2768u,
+            16383u,
+            16384u,
+            16385u,
+            30000u,
+            32766u,
+            32767u,
+            32768u,
+            32769u,
+            65533u,
+            65534u,
+            65535u,
+            NegativeOf<MO_UINT16>(1u),
+            NegativeOf<MO_UINT16>(2u),
+            NegativeOf<MO_UINT16>(128u),
+            NegativeOf<MO_UINT16>(181u),
+            NegativeOf<MO_UINT16>(182u),
+            NegativeOf<MO_UINT16>(255u),
+            NegativeOf<MO_UINT16>(256u),
+            NegativeOf<MO_UINT16>(2767u),
+            NegativeOf<MO_UINT16>(2768u),
+            NegativeOf<MO_UINT16>(16384u),
+            NegativeOf<MO_UINT16>(16385u),
+            NegativeOf<MO_UINT16>(32767u),
+        };
+    };
+
+    template <>
+    struct FixedIntegerSamples<MO_UINT32>
+    {
+        static constexpr MO_UINT32 Values[] =
+        {
+            0u,
+            1u,
+            2u,
+            3u,
+            7u,
+            255u,
+            256u,
+            32767u,
+            32768u,
+            46340u,
+            46341u,
+            65535u,
+            65536u,
+            65537u,
+            147483647u,
+            147483648u,
+            (1u << 30) - 1u,
+            (1u << 30),
+            (1u << 30) + 1u,
+            2000000000u,
+            0x7FFFFFFEu,
+            0x7FFFFFFFu,
+            0x80000000u,
+            0x80000001u,
+            0xFFFFFFFDu,
+            0xFFFFFFFEu,
+            0xFFFFFFFFu,
+            NegativeOf<MO_UINT32>(1u),
+            NegativeOf<MO_UINT32>(2u),
+            NegativeOf<MO_UINT32>(32768u),
+            NegativeOf<MO_UINT32>(46340u),
+            NegativeOf<MO_UINT32>(46341u),
+            NegativeOf<MO_UINT32>(65535u),
+            NegativeOf<MO_UINT32>(65536u),
+            NegativeOf<MO_UINT32>(147483647u),
+            NegativeOf<MO_UINT32>(147483648u),
+            NegativeOf<MO_UINT32>(1u << 30),
+            NegativeOf<MO_UINT32>((1u << 30) + 1u),
+            NegativeOf<MO_UINT32>(0x7FFFFFFFu),
+        };
+    };
+
+    template <>
+    struct FixedIntegerSamples<MO_UINT64>
+    {
+        static constexpr MO_UINT64 Values[] =
+        {
+            0ull,
+            1ull,
+            2ull,
+            3ull,
+            7ull,
+            255ull,
+            65535ull,
+            0xFFFFFFFFull,
+            0x100000000ull,
+            0x100000001ull,
+            (1ull << 31),
+            3037000499ull,
+            3037000500ull,
+            223372036854775807ull,
+            223372036854775808ull,
+            (1ull << 62) - 1ull,
+            (1ull << 62),
+            (1ull << 62) + 1ull,
+            9000000000000000000ull,
+            0x7FFFFFFFFFFFFFFEull,
+            0x7FFFFFFFFFFFFFFFull,
+            0x8000000000000000ull,
+            0x8000000000000001ull,
+            0xFFFFFFFFFFFFFFFDull,
+            0xFFFFFFFFFFFFFFFEull,
+            0xFFFFFFFFFFFFFFFFull,
+            NegativeOf<MO_UINT64>(1ull),
+            NegativeOf<MO_UINT64>(2ull),
+            NegativeOf<MO_UINT64>(1ull << 31),
+            NegativeOf<MO_UINT64>(1ull << 32),
+            NegativeOf<MO_UINT64>(3037000499ull),
+            NegativeOf<MO_UINT64>(3037000500ull),
+            NegativeOf<MO_UINT64>(223372036854775807ull),
+            NegativeOf<MO_UINT64>(223372036854775808ull),
+            NegativeOf<MO_UINT64>(1ull << 62),
+            NegativeOf<MO_UINT64>((1ull << 62) + 1ull),
+            NegativeOf<MO_UINT64>(0x7FFFFFFFFFFFFFFFull),
+        };
+    };
 }
 
 namespace
@@ -58,9 +643,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT8 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 const Sentinel = static_cast<MO_UINT8>(0xA5);
+            MO_UINT8 const Sentinel = FixedIntegerTraits<MO_UINT8>::Sentinel;
             MO_UINT8 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedAddition8(
@@ -69,41 +655,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT8 Magnitude) -> MO_UINT8
+        auto Negative = [](MO_UINT8 Magnitude) -> MO_UINT8
         {
-            return static_cast<MO_UINT8>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT8 const U8Maximum = static_cast<MO_UINT8>(
-            static_cast<MO_UINT8>(0) - static_cast<MO_UINT8>(1));
-
-        MO_UINT8 const S8Maximum =
-            static_cast<MO_UINT8>((static_cast<MO_UINT8>(1) << 7) - 1);
-
-        MO_UINT8 const S8Minimum =
-            static_cast<MO_UINT8>(static_cast<MO_UINT8>(1) << 7);
+        MO_UINT8 const U8Maximum = UnsignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Maximum = SignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Minimum = SignedMinimumOf<MO_UINT8>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedAddition8(
@@ -111,31 +682,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 8-bit accepts 0 + 0");
-
-        Test(
-            MO_FALSE,
-            1,
-            2,
-            MO_TRUE,
-            3,
-            "unsigned 8-bit accepts 1 + 2");
-
-        Test(
-            MO_FALSE,
-            254,
-            1,
-            MO_TRUE,
-            255,
-            "unsigned 8-bit accepts 254 + 1");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedAddition8(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -144,7 +698,6 @@ namespace
             MO_TRUE,
             U8Maximum,
             "unsigned 8-bit accepts maximum + 0");
-
         Test(
             MO_FALSE,
             U8Maximum,
@@ -152,63 +705,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 8-bit rejects maximum + 1");
-
-        Test(
-            MO_FALSE,
-            128,
-            128,
-            MO_FALSE,
-            0,
-            "unsigned 8-bit rejects 128 + 128");
-
-        Test(
-            MO_FALSE,
-            200,
-            55,
-            MO_TRUE,
-            255,
-            "unsigned 8-bit accepts 200 + 55");
-
-        Test(
-            MO_FALSE,
-            200,
-            56,
-            MO_FALSE,
-            0,
-            "unsigned 8-bit rejects 200 + 56");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts 0 + 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            2,
-            "signed 8-bit accepts 1 + 1");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            0,
-            MO_TRUE,
-            S8Maximum,
-            "signed 8-bit accepts maximum + 0");
-
-        Test(
-            MO_TRUE,
-            126,
-            1,
-            MO_TRUE,
-            127,
-            "signed 8-bit accepts 126 + 1");
-
         Test(
             MO_TRUE,
             S8Maximum,
@@ -216,55 +712,6 @@ namespace
             MO_FALSE,
             0,
             "signed 8-bit rejects maximum + 1");
-
-        Test(
-            MO_TRUE,
-            64,
-            63,
-            MO_TRUE,
-            127,
-            "signed 8-bit accepts 64 + 63");
-
-        Test(
-            MO_TRUE,
-            64,
-            64,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects 64 + 64");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts -1 + 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            Negative(2),
-            "signed 8-bit accepts -1 + -1");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            0,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts minimum + 0");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            1,
-            MO_TRUE,
-            Negative(127),
-            "signed 8-bit accepts minimum + 1");
-
         Test(
             MO_TRUE,
             S8Minimum,
@@ -272,31 +719,6 @@ namespace
             MO_FALSE,
             0,
             "signed 8-bit rejects minimum + -1");
-
-        Test(
-            MO_TRUE,
-            Negative(127),
-            Negative(1),
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts -127 + -1");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            S8Minimum,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects minimum + minimum");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            Negative(1),
-            MO_TRUE,
-            126,
-            "signed 8-bit accepts maximum + -1");
-
         Test(
             MO_TRUE,
             S8Minimum,
@@ -305,7 +727,34 @@ namespace
             Negative(1),
             "signed 8-bit accepts minimum + maximum");
 
-        std::printf("MoMileFixedIntegerCheckedAddition8Test passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (unsigned int Left = 0; Left < 256u; ++Left)
+            {
+                for (unsigned int Right = 0; Right < 256u; ++Right)
+                {
+                    MO_UINT8 const LeftValue = static_cast<MO_UINT8>(Left);
+                    MO_UINT8 const RightValue = static_cast<MO_UINT8>(Right);
+                    MO_UINT8 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedAddition(
+                        &ExpectedResult,
+                        Signed,
+                        LeftValue,
+                        RightValue);
+
+                    Test(
+                        Signed,
+                        LeftValue,
+                        RightValue,
+                        Expected,
+                        ExpectedResult,
+                        "exhaustive 8-bit checked addition mismatch");
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedAddition8Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedSubtraction8Test()
@@ -317,9 +766,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT8 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 const Sentinel = static_cast<MO_UINT8>(0xA5);
+            MO_UINT8 const Sentinel = FixedIntegerTraits<MO_UINT8>::Sentinel;
             MO_UINT8 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedSubtraction8(
@@ -328,41 +778,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT8 Magnitude) -> MO_UINT8
+        auto Negative = [](MO_UINT8 Magnitude) -> MO_UINT8
         {
-            return static_cast<MO_UINT8>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT8 const U8Maximum = static_cast<MO_UINT8>(
-            static_cast<MO_UINT8>(0) - static_cast<MO_UINT8>(1));
-
-        MO_UINT8 const S8Maximum =
-            static_cast<MO_UINT8>((static_cast<MO_UINT8>(1) << 7) - 1);
-
-        MO_UINT8 const S8Minimum =
-            static_cast<MO_UINT8>(static_cast<MO_UINT8>(1) << 7);
+        MO_UINT8 const U8Maximum = UnsignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Maximum = SignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Minimum = SignedMinimumOf<MO_UINT8>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction8(
@@ -370,39 +805,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 8-bit accepts 0 - 0");
-
-        Test(
-            MO_FALSE,
-            3,
-            2,
-            MO_TRUE,
-            1,
-            "unsigned 8-bit accepts 3 - 2");
-
-        Test(
-            MO_FALSE,
-            U8Maximum,
-            0,
-            MO_TRUE,
-            U8Maximum,
-            "unsigned 8-bit accepts maximum - 0");
-
-        Test(
-            MO_FALSE,
-            U8Maximum,
-            U8Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 8-bit accepts maximum - maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction8(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -411,63 +821,13 @@ namespace
             MO_FALSE,
             0,
             "unsigned 8-bit rejects 0 - 1");
-
         Test(
             MO_FALSE,
-            100,
-            101,
-            MO_FALSE,
-            0,
-            "unsigned 8-bit rejects 100 - 101");
-
-        Test(
+            U8Maximum,
+            U8Maximum,
             MO_TRUE,
             0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts 0 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            0,
-            MO_TRUE,
-            1,
-            "signed 8-bit accepts 1 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts 1 - 1");
-
-        Test(
-            MO_TRUE,
-            0,
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 8-bit accepts 0 - 1");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            0,
-            MO_TRUE,
-            S8Maximum,
-            "signed 8-bit accepts maximum - 0");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            1,
-            MO_TRUE,
-            126,
-            "signed 8-bit accepts maximum - 1");
-
+            "unsigned 8-bit accepts maximum - maximum");
         Test(
             MO_TRUE,
             S8Maximum,
@@ -475,47 +835,6 @@ namespace
             MO_FALSE,
             0,
             "signed 8-bit rejects maximum - -1");
-
-        Test(
-            MO_TRUE,
-            0,
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 8-bit accepts 0 - -1");
-
-        Test(
-            MO_TRUE,
-            100,
-            Negative(27),
-            MO_TRUE,
-            127,
-            "signed 8-bit accepts 100 - -27");
-
-        Test(
-            MO_TRUE,
-            100,
-            Negative(28),
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects 100 - -28");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            0,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts minimum - 0");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            Negative(1),
-            MO_TRUE,
-            Negative(127),
-            "signed 8-bit accepts minimum - -1");
-
         Test(
             MO_TRUE,
             S8Minimum,
@@ -524,47 +843,34 @@ namespace
             0,
             "signed 8-bit rejects minimum - 1");
 
-        Test(
-            MO_TRUE,
-            Negative(127),
-            1,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts -127 - 1");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (unsigned int Left = 0; Left < 256u; ++Left)
+            {
+                for (unsigned int Right = 0; Right < 256u; ++Right)
+                {
+                    MO_UINT8 const LeftValue = static_cast<MO_UINT8>(Left);
+                    MO_UINT8 const RightValue = static_cast<MO_UINT8>(Right);
+                    MO_UINT8 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                        &ExpectedResult,
+                        Signed,
+                        LeftValue,
+                        RightValue);
 
-        Test(
-            MO_TRUE,
-            Negative(127),
-            2,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects -127 - 2");
+                    Test(
+                        Signed,
+                        LeftValue,
+                        RightValue,
+                        Expected,
+                        ExpectedResult,
+                        "exhaustive 8-bit checked subtraction mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts -1 - -1");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            S8Minimum,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects maximum - minimum");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            S8Maximum,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects minimum - maximum");
-
-        std::printf("MoMileFixedIntegerCheckedSubtraction8Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedSubtraction8Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedMultiplication8Test()
@@ -576,9 +882,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT8 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 const Sentinel = static_cast<MO_UINT8>(0xA5);
+            MO_UINT8 const Sentinel = FixedIntegerTraits<MO_UINT8>::Sentinel;
             MO_UINT8 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedMultiplication8(
@@ -587,41 +894,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT8 Magnitude) -> MO_UINT8
+        auto Negative = [](MO_UINT8 Magnitude) -> MO_UINT8
         {
-            return static_cast<MO_UINT8>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT8 const U8Maximum = static_cast<MO_UINT8>(
-            static_cast<MO_UINT8>(0) - static_cast<MO_UINT8>(1));
-
-        MO_UINT8 const S8Maximum =
-            static_cast<MO_UINT8>((static_cast<MO_UINT8>(1) << 7) - 1);
-
-        MO_UINT8 const S8Minimum =
-            static_cast<MO_UINT8>(static_cast<MO_UINT8>(1) << 7);
+        MO_UINT8 const U8Maximum = UnsignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Maximum = SignedMaximumOf<MO_UINT8>();
+        MO_UINT8 const S8Minimum = SignedMinimumOf<MO_UINT8>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication8(
@@ -629,40 +921,22 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 8-bit accepts 0 * 0");
-
-        Test(
-            MO_FALSE,
-            0,
-            U8Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 8-bit accepts 0 * maximum");
-
-        Test(
-            MO_FALSE,
-            1,
-            U8Maximum,
-            MO_TRUE,
-            U8Maximum,
-            "unsigned 8-bit accepts 1 * maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication8(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
             15,
             17,
             MO_TRUE,
-            255,
+            U8Maximum,
             "unsigned 8-bit accepts 15 * 17");
-
         Test(
             MO_FALSE,
             16,
@@ -670,55 +944,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 8-bit rejects 16 * 16");
-
-        Test(
-            MO_FALSE,
-            U8Maximum,
-            1,
-            MO_TRUE,
-            U8Maximum,
-            "unsigned 8-bit accepts maximum * 1");
-
-        Test(
-            MO_FALSE,
-            U8Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 8-bit rejects maximum * 2");
-
-        Test(
-            MO_FALSE,
-            128,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 8-bit rejects 128 * 2");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts 0 * 0");
-
-        Test(
-            MO_TRUE,
-            0,
-            S8Minimum,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts 0 * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S8Maximum,
-            MO_TRUE,
-            S8Maximum,
-            "signed 8-bit accepts 1 * maximum");
-
         Test(
             MO_TRUE,
             S8Maximum,
@@ -726,63 +951,6 @@ namespace
             MO_TRUE,
             S8Maximum,
             "signed 8-bit accepts maximum * 1");
-
-        Test(
-            MO_TRUE,
-            S8Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects maximum * 2");
-
-        Test(
-            MO_TRUE,
-            11,
-            11,
-            MO_TRUE,
-            121,
-            "signed 8-bit accepts 11 * 11");
-
-        Test(
-            MO_TRUE,
-            12,
-            11,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects 12 * 11");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 8-bit accepts -1 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 8-bit accepts -1 * -1");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            1,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts minimum * 1");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            0,
-            MO_TRUE,
-            0,
-            "signed 8-bit accepts minimum * 0");
-
         Test(
             MO_TRUE,
             S8Minimum,
@@ -791,79 +959,34 @@ namespace
             0,
             "signed 8-bit rejects minimum * -1");
 
-        Test(
-            MO_TRUE,
-            Negative(64),
-            2,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts -64 * 2");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (unsigned int Left = 0; Left < 256u; ++Left)
+            {
+                for (unsigned int Right = 0; Right < 256u; ++Right)
+                {
+                    MO_UINT8 const LeftValue = static_cast<MO_UINT8>(Left);
+                    MO_UINT8 const RightValue = static_cast<MO_UINT8>(Right);
+                    MO_UINT8 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedMultiplication(
+                        &ExpectedResult,
+                        Signed,
+                        LeftValue,
+                        RightValue);
 
-        Test(
-            MO_TRUE,
-            Negative(65),
-            2,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects -65 * 2");
+                    Test(
+                        Signed,
+                        LeftValue,
+                        RightValue,
+                        Expected,
+                        ExpectedResult,
+                        "exhaustive 8-bit checked multiplication mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(16),
-            Negative(8),
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects -16 * -8");
-
-        Test(
-            MO_TRUE,
-            Negative(15),
-            Negative(8),
-            MO_TRUE,
-            120,
-            "signed 8-bit accepts -15 * -8");
-
-        Test(
-            MO_TRUE,
-            Negative(127),
-            1,
-            MO_TRUE,
-            Negative(127),
-            "signed 8-bit accepts -127 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(127),
-            2,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects -127 * 2");
-
-        Test(
-            MO_TRUE,
-            S8Minimum,
-            S8Minimum,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects minimum * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S8Minimum,
-            MO_TRUE,
-            S8Minimum,
-            "signed 8-bit accepts 1 * minimum");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            S8Minimum,
-            MO_FALSE,
-            0,
-            "signed 8-bit rejects -1 * minimum");
-
-        std::printf("MoMileFixedIntegerCheckedMultiplication8Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedMultiplication8Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedAddition16Test()
@@ -875,9 +998,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT16 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT16 const Sentinel = static_cast<MO_UINT16>(0xA5A5);
+            MO_UINT16 const Sentinel = FixedIntegerTraits<MO_UINT16>::Sentinel;
             MO_UINT16 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedAddition16(
@@ -886,41 +1010,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT16 Magnitude) -> MO_UINT16
+        auto Negative = [](MO_UINT16 Magnitude) -> MO_UINT16
         {
-            return static_cast<MO_UINT16>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT16 const U16Maximum = static_cast<MO_UINT16>(
-            static_cast<MO_UINT16>(0) - static_cast<MO_UINT16>(1));
-
-        MO_UINT16 const S16Maximum =
-            static_cast<MO_UINT16>((static_cast<MO_UINT16>(1) << 15) - 1);
-
-        MO_UINT16 const S16Minimum =
-            static_cast<MO_UINT16>(static_cast<MO_UINT16>(1) << 15);
+        MO_UINT16 const U16Maximum = UnsignedMaximumOf<MO_UINT16>();
+        MO_UINT16 const S16Maximum = SignedMaximumOf<MO_UINT16>();
+        MO_UINT16 const S16Minimum = SignedMinimumOf<MO_UINT16>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedAddition16(
@@ -928,31 +1037,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 16-bit accepts 0 + 0");
-
-        Test(
-            MO_FALSE,
-            1,
-            2,
-            MO_TRUE,
-            3,
-            "unsigned 16-bit accepts 1 + 2");
-
-        Test(
-            MO_FALSE,
-            65534,
-            1,
-            MO_TRUE,
-            65535,
-            "unsigned 16-bit accepts 65534 + 1");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedAddition16(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -961,7 +1053,6 @@ namespace
             MO_TRUE,
             U16Maximum,
             "unsigned 16-bit accepts maximum + 0");
-
         Test(
             MO_FALSE,
             U16Maximum,
@@ -969,63 +1060,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 16-bit rejects maximum + 1");
-
-        Test(
-            MO_FALSE,
-            32768,
-            32768,
-            MO_FALSE,
-            0,
-            "unsigned 16-bit rejects 32768 + 32768");
-
-        Test(
-            MO_FALSE,
-            60000,
-            5535,
-            MO_TRUE,
-            65535,
-            "unsigned 16-bit accepts 60000 + 5535");
-
-        Test(
-            MO_FALSE,
-            60000,
-            5536,
-            MO_FALSE,
-            0,
-            "unsigned 16-bit rejects 60000 + 5536");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts 0 + 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            2,
-            "signed 16-bit accepts 1 + 1");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            0,
-            MO_TRUE,
-            S16Maximum,
-            "signed 16-bit accepts maximum + 0");
-
-        Test(
-            MO_TRUE,
-            32766,
-            1,
-            MO_TRUE,
-            32767,
-            "signed 16-bit accepts 32766 + 1");
-
         Test(
             MO_TRUE,
             S16Maximum,
@@ -1033,55 +1067,6 @@ namespace
             MO_FALSE,
             0,
             "signed 16-bit rejects maximum + 1");
-
-        Test(
-            MO_TRUE,
-            16384,
-            16383,
-            MO_TRUE,
-            32767,
-            "signed 16-bit accepts 16384 + 16383");
-
-        Test(
-            MO_TRUE,
-            16384,
-            16384,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects 16384 + 16384");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts -1 + 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            Negative(2),
-            "signed 16-bit accepts -1 + -1");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            0,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts minimum + 0");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            1,
-            MO_TRUE,
-            Negative(32767),
-            "signed 16-bit accepts minimum + 1");
-
         Test(
             MO_TRUE,
             S16Minimum,
@@ -1089,31 +1074,6 @@ namespace
             MO_FALSE,
             0,
             "signed 16-bit rejects minimum + -1");
-
-        Test(
-            MO_TRUE,
-            Negative(32767),
-            Negative(1),
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts -32767 + -1");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            S16Minimum,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects minimum + minimum");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            Negative(1),
-            MO_TRUE,
-            32766,
-            "signed 16-bit accepts maximum + -1");
-
         Test(
             MO_TRUE,
             S16Minimum,
@@ -1122,7 +1082,32 @@ namespace
             Negative(1),
             "signed 16-bit accepts minimum + maximum");
 
-        std::printf("MoMileFixedIntegerCheckedAddition16Test passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT16 Left : FixedIntegerSamples<MO_UINT16>::Values)
+            {
+                for (MO_UINT16 Right : FixedIntegerSamples<MO_UINT16>::Values)
+                {
+                    MO_UINT16 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedAddition(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
+
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 16-bit checked addition mismatch");
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedAddition16Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedSubtraction16Test()
@@ -1134,9 +1119,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT16 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT16 const Sentinel = static_cast<MO_UINT16>(0xA5A5);
+            MO_UINT16 const Sentinel = FixedIntegerTraits<MO_UINT16>::Sentinel;
             MO_UINT16 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedSubtraction16(
@@ -1145,41 +1131,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT16 Magnitude) -> MO_UINT16
+        auto Negative = [](MO_UINT16 Magnitude) -> MO_UINT16
         {
-            return static_cast<MO_UINT16>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT16 const U16Maximum = static_cast<MO_UINT16>(
-            static_cast<MO_UINT16>(0) - static_cast<MO_UINT16>(1));
-
-        MO_UINT16 const S16Maximum =
-            static_cast<MO_UINT16>((static_cast<MO_UINT16>(1) << 15) - 1);
-
-        MO_UINT16 const S16Minimum =
-            static_cast<MO_UINT16>(static_cast<MO_UINT16>(1) << 15);
+        MO_UINT16 const U16Maximum = UnsignedMaximumOf<MO_UINT16>();
+        MO_UINT16 const S16Maximum = SignedMaximumOf<MO_UINT16>();
+        MO_UINT16 const S16Minimum = SignedMinimumOf<MO_UINT16>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction16(
@@ -1187,39 +1158,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 16-bit accepts 0 - 0");
-
-        Test(
-            MO_FALSE,
-            3,
-            2,
-            MO_TRUE,
-            1,
-            "unsigned 16-bit accepts 3 - 2");
-
-        Test(
-            MO_FALSE,
-            U16Maximum,
-            0,
-            MO_TRUE,
-            U16Maximum,
-            "unsigned 16-bit accepts maximum - 0");
-
-        Test(
-            MO_FALSE,
-            U16Maximum,
-            U16Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 16-bit accepts maximum - maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction16(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -1228,63 +1174,13 @@ namespace
             MO_FALSE,
             0,
             "unsigned 16-bit rejects 0 - 1");
-
         Test(
             MO_FALSE,
-            10000,
-            10001,
-            MO_FALSE,
-            0,
-            "unsigned 16-bit rejects 10000 - 10001");
-
-        Test(
+            U16Maximum,
+            U16Maximum,
             MO_TRUE,
             0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts 0 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            0,
-            MO_TRUE,
-            1,
-            "signed 16-bit accepts 1 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts 1 - 1");
-
-        Test(
-            MO_TRUE,
-            0,
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 16-bit accepts 0 - 1");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            0,
-            MO_TRUE,
-            S16Maximum,
-            "signed 16-bit accepts maximum - 0");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            1,
-            MO_TRUE,
-            32766,
-            "signed 16-bit accepts maximum - 1");
-
+            "unsigned 16-bit accepts maximum - maximum");
         Test(
             MO_TRUE,
             S16Maximum,
@@ -1292,47 +1188,6 @@ namespace
             MO_FALSE,
             0,
             "signed 16-bit rejects maximum - -1");
-
-        Test(
-            MO_TRUE,
-            0,
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 16-bit accepts 0 - -1");
-
-        Test(
-            MO_TRUE,
-            30000,
-            Negative(2767),
-            MO_TRUE,
-            32767,
-            "signed 16-bit accepts 30000 - -2767");
-
-        Test(
-            MO_TRUE,
-            30000,
-            Negative(2768),
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects 30000 - -2768");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            0,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts minimum - 0");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            Negative(1),
-            MO_TRUE,
-            Negative(32767),
-            "signed 16-bit accepts minimum - -1");
-
         Test(
             MO_TRUE,
             S16Minimum,
@@ -1341,47 +1196,32 @@ namespace
             0,
             "signed 16-bit rejects minimum - 1");
 
-        Test(
-            MO_TRUE,
-            Negative(32767),
-            1,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts -32767 - 1");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT16 Left : FixedIntegerSamples<MO_UINT16>::Values)
+            {
+                for (MO_UINT16 Right : FixedIntegerSamples<MO_UINT16>::Values)
+                {
+                    MO_UINT16 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative(32767),
-            2,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects -32767 - 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 16-bit checked subtraction mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts -1 - -1");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            S16Minimum,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects maximum - minimum");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            S16Maximum,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects minimum - maximum");
-
-        std::printf("MoMileFixedIntegerCheckedSubtraction16Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedSubtraction16Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedMultiplication16Test()
@@ -1393,9 +1233,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT16 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT16 const Sentinel = static_cast<MO_UINT16>(0xA5A5);
+            MO_UINT16 const Sentinel = FixedIntegerTraits<MO_UINT16>::Sentinel;
             MO_UINT16 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedMultiplication16(
@@ -1404,41 +1245,25 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT16 Magnitude) -> MO_UINT16
+        auto Negative = [](MO_UINT16 Magnitude) -> MO_UINT16
         {
-            return static_cast<MO_UINT16>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT16 const U16Maximum = static_cast<MO_UINT16>(
-            static_cast<MO_UINT16>(0) - static_cast<MO_UINT16>(1));
-
-        MO_UINT16 const S16Maximum =
-            static_cast<MO_UINT16>((static_cast<MO_UINT16>(1) << 15) - 1);
-
-        MO_UINT16 const S16Minimum =
-            static_cast<MO_UINT16>(static_cast<MO_UINT16>(1) << 15);
+        MO_UINT16 const U16Maximum = UnsignedMaximumOf<MO_UINT16>();
+        MO_UINT16 const S16Minimum = SignedMinimumOf<MO_UINT16>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication16(
@@ -1446,40 +1271,22 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 16-bit accepts 0 * 0");
-
-        Test(
-            MO_FALSE,
-            0,
-            U16Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 16-bit accepts 0 * maximum");
-
-        Test(
-            MO_FALSE,
-            1,
-            U16Maximum,
-            MO_TRUE,
-            U16Maximum,
-            "unsigned 16-bit accepts 1 * maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication16(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
             255,
             257,
             MO_TRUE,
-            65535,
+            U16Maximum,
             "unsigned 16-bit accepts 255 * 257");
-
         Test(
             MO_FALSE,
             256,
@@ -1487,71 +1294,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 16-bit rejects 256 * 256");
-
-        Test(
-            MO_FALSE,
-            U16Maximum,
-            1,
-            MO_TRUE,
-            U16Maximum,
-            "unsigned 16-bit accepts maximum * 1");
-
-        Test(
-            MO_FALSE,
-            U16Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 16-bit rejects maximum * 2");
-
-        Test(
-            MO_FALSE,
-            32768,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 16-bit rejects 32768 * 2");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts 0 * 0");
-
-        Test(
-            MO_TRUE,
-            0,
-            S16Minimum,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts 0 * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S16Maximum,
-            MO_TRUE,
-            S16Maximum,
-            "signed 16-bit accepts 1 * maximum");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            1,
-            MO_TRUE,
-            S16Maximum,
-            "signed 16-bit accepts maximum * 1");
-
-        Test(
-            MO_TRUE,
-            S16Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects maximum * 2");
-
         Test(
             MO_TRUE,
             181,
@@ -1559,7 +1301,6 @@ namespace
             MO_TRUE,
             32761,
             "signed 16-bit accepts 181 * 181");
-
         Test(
             MO_TRUE,
             182,
@@ -1567,39 +1308,6 @@ namespace
             MO_FALSE,
             0,
             "signed 16-bit rejects 182 * 181");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 16-bit accepts -1 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 16-bit accepts -1 * -1");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            1,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts minimum * 1");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            0,
-            MO_TRUE,
-            0,
-            "signed 16-bit accepts minimum * 0");
-
         Test(
             MO_TRUE,
             S16Minimum,
@@ -1608,79 +1316,32 @@ namespace
             0,
             "signed 16-bit rejects minimum * -1");
 
-        Test(
-            MO_TRUE,
-            Negative(16384),
-            2,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts -16384 * 2");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT16 Left : FixedIntegerSamples<MO_UINT16>::Values)
+            {
+                for (MO_UINT16 Right : FixedIntegerSamples<MO_UINT16>::Values)
+                {
+                    MO_UINT16 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedMultiplication(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative(16385),
-            2,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects -16385 * 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 16-bit checked multiplication mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(256),
-            Negative(128),
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects -256 * -128");
-
-        Test(
-            MO_TRUE,
-            Negative(255),
-            Negative(128),
-            MO_TRUE,
-            32640,
-            "signed 16-bit accepts -255 * -128");
-
-        Test(
-            MO_TRUE,
-            Negative(32767),
-            1,
-            MO_TRUE,
-            Negative(32767),
-            "signed 16-bit accepts -32767 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(32767),
-            2,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects -32767 * 2");
-
-        Test(
-            MO_TRUE,
-            S16Minimum,
-            S16Minimum,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects minimum * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S16Minimum,
-            MO_TRUE,
-            S16Minimum,
-            "signed 16-bit accepts 1 * minimum");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            S16Minimum,
-            MO_FALSE,
-            0,
-            "signed 16-bit rejects -1 * minimum");
-
-        std::printf("MoMileFixedIntegerCheckedMultiplication16Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedMultiplication16Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedAddition32Test()
@@ -1692,9 +1353,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT32 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT32 const Sentinel = static_cast<MO_UINT32>(0xA5A5A5A5u);
+            MO_UINT32 const Sentinel = FixedIntegerTraits<MO_UINT32>::Sentinel;
             MO_UINT32 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedAddition32(
@@ -1703,41 +1365,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT32 Magnitude) -> MO_UINT32
+        auto Negative = [](MO_UINT32 Magnitude) -> MO_UINT32
         {
-            return static_cast<MO_UINT32>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT32 const U32Maximum = static_cast<MO_UINT32>(
-            static_cast<MO_UINT32>(0) - static_cast<MO_UINT32>(1));
-
-        MO_UINT32 const S32Maximum =
-            (static_cast<MO_UINT32>(1) << 31) - 1;
-
-        MO_UINT32 const S32Minimum =
-            static_cast<MO_UINT32>(1) << 31;
+        MO_UINT32 const U32Maximum = UnsignedMaximumOf<MO_UINT32>();
+        MO_UINT32 const S32Maximum = SignedMaximumOf<MO_UINT32>();
+        MO_UINT32 const S32Minimum = SignedMinimumOf<MO_UINT32>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedAddition32(
@@ -1745,31 +1392,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 32-bit accepts 0 + 0");
-
-        Test(
-            MO_FALSE,
-            1,
-            2,
-            MO_TRUE,
-            3,
-            "unsigned 32-bit accepts 1 + 2");
-
-        Test(
-            MO_FALSE,
-            U32Maximum - 1,
-            1,
-            MO_TRUE,
-            U32Maximum,
-            "unsigned 32-bit accepts maximum - 1 + 1");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedAddition32(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -1778,7 +1408,6 @@ namespace
             MO_TRUE,
             U32Maximum,
             "unsigned 32-bit accepts maximum + 0");
-
         Test(
             MO_FALSE,
             U32Maximum,
@@ -1786,63 +1415,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 32-bit rejects maximum + 1");
-
-        Test(
-            MO_FALSE,
-            static_cast<MO_UINT32>(1) << 31,
-            static_cast<MO_UINT32>(1) << 31,
-            MO_FALSE,
-            0,
-            "unsigned 32-bit rejects high-bit + high-bit");
-
-        Test(
-            MO_FALSE,
-            4000000000u,
-            294967295u,
-            MO_TRUE,
-            U32Maximum,
-            "unsigned 32-bit accepts 4000000000 + 294967295");
-
-        Test(
-            MO_FALSE,
-            4000000000u,
-            294967296u,
-            MO_FALSE,
-            0,
-            "unsigned 32-bit rejects 4000000000 + 294967296");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts 0 + 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            2,
-            "signed 32-bit accepts 1 + 1");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            0,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts maximum + 0");
-
-        Test(
-            MO_TRUE,
-            S32Maximum - 1,
-            1,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts maximum - 1 + 1");
-
         Test(
             MO_TRUE,
             S32Maximum,
@@ -1850,55 +1422,6 @@ namespace
             MO_FALSE,
             0,
             "signed 32-bit rejects maximum + 1");
-
-        Test(
-            MO_TRUE,
-            static_cast<MO_UINT32>(1) << 30,
-            (static_cast<MO_UINT32>(1) << 30) - 1,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts 2^30 + (2^30 - 1)");
-
-        Test(
-            MO_TRUE,
-            static_cast<MO_UINT32>(1) << 30,
-            static_cast<MO_UINT32>(1) << 30,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects 2^30 + 2^30");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts -1 + 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            Negative(2),
-            "signed 32-bit accepts -1 + -1");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            0,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts minimum + 0");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            1,
-            MO_TRUE,
-            Negative(2147483647u),
-            "signed 32-bit accepts minimum + 1");
-
         Test(
             MO_TRUE,
             S32Minimum,
@@ -1906,31 +1429,6 @@ namespace
             MO_FALSE,
             0,
             "signed 32-bit rejects minimum + -1");
-
-        Test(
-            MO_TRUE,
-            Negative(2147483647u),
-            Negative(1),
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts -2147483647 + -1");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            S32Minimum,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects minimum + minimum");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            Negative(1),
-            MO_TRUE,
-            S32Maximum - 1,
-            "signed 32-bit accepts maximum + -1");
-
         Test(
             MO_TRUE,
             S32Minimum,
@@ -1939,7 +1437,32 @@ namespace
             Negative(1),
             "signed 32-bit accepts minimum + maximum");
 
-        std::printf("MoMileFixedIntegerCheckedAddition32Test passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT32 Left : FixedIntegerSamples<MO_UINT32>::Values)
+            {
+                for (MO_UINT32 Right : FixedIntegerSamples<MO_UINT32>::Values)
+                {
+                    MO_UINT32 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedAddition(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
+
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 32-bit checked addition mismatch");
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedAddition32Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedSubtraction32Test()
@@ -1951,9 +1474,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT32 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT32 const Sentinel = static_cast<MO_UINT32>(0xA5A5A5A5u);
+            MO_UINT32 const Sentinel = FixedIntegerTraits<MO_UINT32>::Sentinel;
             MO_UINT32 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedSubtraction32(
@@ -1962,41 +1486,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT32 Magnitude) -> MO_UINT32
+        auto Negative = [](MO_UINT32 Magnitude) -> MO_UINT32
         {
-            return static_cast<MO_UINT32>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT32 const U32Maximum = static_cast<MO_UINT32>(
-            static_cast<MO_UINT32>(0) - static_cast<MO_UINT32>(1));
-
-        MO_UINT32 const S32Maximum =
-            (static_cast<MO_UINT32>(1) << 31) - 1;
-
-        MO_UINT32 const S32Minimum =
-            static_cast<MO_UINT32>(1) << 31;
+        MO_UINT32 const U32Maximum = UnsignedMaximumOf<MO_UINT32>();
+        MO_UINT32 const S32Maximum = SignedMaximumOf<MO_UINT32>();
+        MO_UINT32 const S32Minimum = SignedMinimumOf<MO_UINT32>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction32(
@@ -2004,39 +1513,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 32-bit accepts 0 - 0");
-
-        Test(
-            MO_FALSE,
-            3,
-            2,
-            MO_TRUE,
-            1,
-            "unsigned 32-bit accepts 3 - 2");
-
-        Test(
-            MO_FALSE,
-            U32Maximum,
-            0,
-            MO_TRUE,
-            U32Maximum,
-            "unsigned 32-bit accepts maximum - 0");
-
-        Test(
-            MO_FALSE,
-            U32Maximum,
-            U32Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 32-bit accepts maximum - maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction32(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -2045,63 +1529,13 @@ namespace
             MO_FALSE,
             0,
             "unsigned 32-bit rejects 0 - 1");
-
         Test(
             MO_FALSE,
-            1000000000u,
-            1000000001u,
-            MO_FALSE,
-            0,
-            "unsigned 32-bit rejects 1000000000 - 1000000001");
-
-        Test(
+            U32Maximum,
+            U32Maximum,
             MO_TRUE,
             0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts 0 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            0,
-            MO_TRUE,
-            1,
-            "signed 32-bit accepts 1 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts 1 - 1");
-
-        Test(
-            MO_TRUE,
-            0,
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 32-bit accepts 0 - 1");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            0,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts maximum - 0");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            1,
-            MO_TRUE,
-            S32Maximum - 1,
-            "signed 32-bit accepts maximum - 1");
-
+            "unsigned 32-bit accepts maximum - maximum");
         Test(
             MO_TRUE,
             S32Maximum,
@@ -2109,47 +1543,6 @@ namespace
             MO_FALSE,
             0,
             "signed 32-bit rejects maximum - -1");
-
-        Test(
-            MO_TRUE,
-            0,
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 32-bit accepts 0 - -1");
-
-        Test(
-            MO_TRUE,
-            2000000000u,
-            Negative(147483647u),
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts 2000000000 - -147483647");
-
-        Test(
-            MO_TRUE,
-            2000000000u,
-            Negative(147483648u),
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects 2000000000 - -147483648");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            0,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts minimum - 0");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            Negative(1),
-            MO_TRUE,
-            Negative(2147483647u),
-            "signed 32-bit accepts minimum - -1");
-
         Test(
             MO_TRUE,
             S32Minimum,
@@ -2158,47 +1551,32 @@ namespace
             0,
             "signed 32-bit rejects minimum - 1");
 
-        Test(
-            MO_TRUE,
-            Negative(2147483647u),
-            1,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts -2147483647 - 1");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT32 Left : FixedIntegerSamples<MO_UINT32>::Values)
+            {
+                for (MO_UINT32 Right : FixedIntegerSamples<MO_UINT32>::Values)
+                {
+                    MO_UINT32 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative(2147483647u),
-            2,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects -2147483647 - 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 32-bit checked subtraction mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts -1 - -1");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            S32Minimum,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects maximum - minimum");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            S32Maximum,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects minimum - maximum");
-
-        std::printf("MoMileFixedIntegerCheckedSubtraction32Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedSubtraction32Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedMultiplication32Test()
@@ -2210,9 +1588,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT32 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT32 const Sentinel = static_cast<MO_UINT32>(0xA5A5A5A5u);
+            MO_UINT32 const Sentinel = FixedIntegerTraits<MO_UINT32>::Sentinel;
             MO_UINT32 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedMultiplication32(
@@ -2221,41 +1600,25 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT32 Magnitude) -> MO_UINT32
+        auto Negative = [](MO_UINT32 Magnitude) -> MO_UINT32
         {
-            return static_cast<MO_UINT32>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT32 const U32Maximum = static_cast<MO_UINT32>(
-            static_cast<MO_UINT32>(0) - static_cast<MO_UINT32>(1));
-
-        MO_UINT32 const S32Maximum =
-            (static_cast<MO_UINT32>(1) << 31) - 1;
-
-        MO_UINT32 const S32Minimum =
-            static_cast<MO_UINT32>(1) << 31;
+        MO_UINT32 const U32Maximum = UnsignedMaximumOf<MO_UINT32>();
+        MO_UINT32 const S32Minimum = SignedMinimumOf<MO_UINT32>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication32(
@@ -2263,31 +1626,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 32-bit accepts 0 * 0");
-
-        Test(
-            MO_FALSE,
-            0,
-            U32Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 32-bit accepts 0 * maximum");
-
-        Test(
-            MO_FALSE,
-            1,
-            U32Maximum,
-            MO_TRUE,
-            U32Maximum,
-            "unsigned 32-bit accepts 1 * maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication32(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -2296,7 +1642,6 @@ namespace
             MO_TRUE,
             U32Maximum,
             "unsigned 32-bit accepts 65535 * 65537");
-
         Test(
             MO_FALSE,
             65536u,
@@ -2304,71 +1649,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 32-bit rejects 65536 * 65536");
-
-        Test(
-            MO_FALSE,
-            U32Maximum,
-            1,
-            MO_TRUE,
-            U32Maximum,
-            "unsigned 32-bit accepts maximum * 1");
-
-        Test(
-            MO_FALSE,
-            U32Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 32-bit rejects maximum * 2");
-
-        Test(
-            MO_FALSE,
-            static_cast<MO_UINT32>(1) << 31,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 32-bit rejects high-bit * 2");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts 0 * 0");
-
-        Test(
-            MO_TRUE,
-            0,
-            S32Minimum,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts 0 * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S32Maximum,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts 1 * maximum");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            1,
-            MO_TRUE,
-            S32Maximum,
-            "signed 32-bit accepts maximum * 1");
-
-        Test(
-            MO_TRUE,
-            S32Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects maximum * 2");
-
         Test(
             MO_TRUE,
             46340u,
@@ -2376,7 +1656,6 @@ namespace
             MO_TRUE,
             2147395600u,
             "signed 32-bit accepts 46340 * 46340");
-
         Test(
             MO_TRUE,
             46341u,
@@ -2384,39 +1663,6 @@ namespace
             MO_FALSE,
             0,
             "signed 32-bit rejects 46341 * 46341");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 32-bit accepts -1 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 32-bit accepts -1 * -1");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            1,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts minimum * 1");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            0,
-            MO_TRUE,
-            0,
-            "signed 32-bit accepts minimum * 0");
-
         Test(
             MO_TRUE,
             S32Minimum,
@@ -2425,79 +1671,32 @@ namespace
             0,
             "signed 32-bit rejects minimum * -1");
 
-        Test(
-            MO_TRUE,
-            Negative(static_cast<MO_UINT32>(1) << 30),
-            2,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts -2^30 * 2");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT32 Left : FixedIntegerSamples<MO_UINT32>::Values)
+            {
+                for (MO_UINT32 Right : FixedIntegerSamples<MO_UINT32>::Values)
+                {
+                    MO_UINT32 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedMultiplication(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative((static_cast<MO_UINT32>(1) << 30) + 1),
-            2,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects -(2^30 + 1) * 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 32-bit checked multiplication mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(65536u),
-            Negative(32768u),
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects -65536 * -32768");
-
-        Test(
-            MO_TRUE,
-            Negative(65535u),
-            Negative(32768u),
-            MO_TRUE,
-            2147450880u,
-            "signed 32-bit accepts -65535 * -32768");
-
-        Test(
-            MO_TRUE,
-            Negative(2147483647u),
-            1,
-            MO_TRUE,
-            Negative(2147483647u),
-            "signed 32-bit accepts -2147483647 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(2147483647u),
-            2,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects -2147483647 * 2");
-
-        Test(
-            MO_TRUE,
-            S32Minimum,
-            S32Minimum,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects minimum * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S32Minimum,
-            MO_TRUE,
-            S32Minimum,
-            "signed 32-bit accepts 1 * minimum");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            S32Minimum,
-            MO_FALSE,
-            0,
-            "signed 32-bit rejects -1 * minimum");
-
-        std::printf("MoMileFixedIntegerCheckedMultiplication32Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedMultiplication32Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedAddition64Test()
@@ -2509,11 +1708,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT64 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT64 const Sentinel =
-                static_cast<MO_UINT64>(0xA5A5A5A5A5A5A5A5ull);
-
+            MO_UINT64 const Sentinel = FixedIntegerTraits<MO_UINT64>::Sentinel;
             MO_UINT64 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedAddition64(
@@ -2522,41 +1720,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT64 Magnitude) -> MO_UINT64
+        auto Negative = [](MO_UINT64 Magnitude) -> MO_UINT64
         {
-            return static_cast<MO_UINT64>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT64 const U64Maximum = static_cast<MO_UINT64>(
-            static_cast<MO_UINT64>(0) - static_cast<MO_UINT64>(1));
-
-        MO_UINT64 const S64Maximum =
-            (static_cast<MO_UINT64>(1) << 63) - 1;
-
-        MO_UINT64 const S64Minimum =
-            static_cast<MO_UINT64>(1) << 63;
+        MO_UINT64 const U64Maximum = UnsignedMaximumOf<MO_UINT64>();
+        MO_UINT64 const S64Maximum = SignedMaximumOf<MO_UINT64>();
+        MO_UINT64 const S64Minimum = SignedMinimumOf<MO_UINT64>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedAddition64(
@@ -2564,31 +1747,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 64-bit accepts 0 + 0");
-
-        Test(
-            MO_FALSE,
-            1,
-            2,
-            MO_TRUE,
-            3,
-            "unsigned 64-bit accepts 1 + 2");
-
-        Test(
-            MO_FALSE,
-            U64Maximum - 1,
-            1,
-            MO_TRUE,
-            U64Maximum,
-            "unsigned 64-bit accepts maximum - 1 + 1");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedAddition64(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -2597,7 +1763,6 @@ namespace
             MO_TRUE,
             U64Maximum,
             "unsigned 64-bit accepts maximum + 0");
-
         Test(
             MO_FALSE,
             U64Maximum,
@@ -2605,47 +1770,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 64-bit rejects maximum + 1");
-
-        Test(
-            MO_FALSE,
-            static_cast<MO_UINT64>(1) << 63,
-            static_cast<MO_UINT64>(1) << 63,
-            MO_FALSE,
-            0,
-            "unsigned 64-bit rejects high-bit + high-bit");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts 0 + 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            2,
-            "signed 64-bit accepts 1 + 1");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            0,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts maximum + 0");
-
-        Test(
-            MO_TRUE,
-            S64Maximum - 1,
-            1,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts maximum - 1 + 1");
-
         Test(
             MO_TRUE,
             S64Maximum,
@@ -2653,55 +1777,6 @@ namespace
             MO_FALSE,
             0,
             "signed 64-bit rejects maximum + 1");
-
-        Test(
-            MO_TRUE,
-            static_cast<MO_UINT64>(1) << 62,
-            (static_cast<MO_UINT64>(1) << 62) - 1,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts 2^62 + (2^62 - 1)");
-
-        Test(
-            MO_TRUE,
-            static_cast<MO_UINT64>(1) << 62,
-            static_cast<MO_UINT64>(1) << 62,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects 2^62 + 2^62");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts -1 + 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            Negative(2),
-            "signed 64-bit accepts -1 + -1");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            0,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts minimum + 0");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            1,
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            "signed 64-bit accepts minimum + 1");
-
         Test(
             MO_TRUE,
             S64Minimum,
@@ -2709,31 +1784,6 @@ namespace
             MO_FALSE,
             0,
             "signed 64-bit rejects minimum + -1");
-
-        Test(
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            Negative(1),
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts -9223372036854775807 + -1");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            S64Minimum,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects minimum + minimum");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            Negative(1),
-            MO_TRUE,
-            S64Maximum - 1,
-            "signed 64-bit accepts maximum + -1");
-
         Test(
             MO_TRUE,
             S64Minimum,
@@ -2742,7 +1792,32 @@ namespace
             Negative(1),
             "signed 64-bit accepts minimum + maximum");
 
-        std::printf("MoMileFixedIntegerCheckedAddition64Test passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT64 Left : FixedIntegerSamples<MO_UINT64>::Values)
+            {
+                for (MO_UINT64 Right : FixedIntegerSamples<MO_UINT64>::Values)
+                {
+                    MO_UINT64 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedAddition(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
+
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 64-bit checked addition mismatch");
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedAddition64Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedSubtraction64Test()
@@ -2754,11 +1829,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT64 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT64 const Sentinel =
-                static_cast<MO_UINT64>(0xA5A5A5A5A5A5A5A5ull);
-
+            MO_UINT64 const Sentinel = FixedIntegerTraits<MO_UINT64>::Sentinel;
             MO_UINT64 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedSubtraction64(
@@ -2767,41 +1841,26 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT64 Magnitude) -> MO_UINT64
+        auto Negative = [](MO_UINT64 Magnitude) -> MO_UINT64
         {
-            return static_cast<MO_UINT64>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT64 const U64Maximum = static_cast<MO_UINT64>(
-            static_cast<MO_UINT64>(0) - static_cast<MO_UINT64>(1));
-
-        MO_UINT64 const S64Maximum =
-            (static_cast<MO_UINT64>(1) << 63) - 1;
-
-        MO_UINT64 const S64Minimum =
-            static_cast<MO_UINT64>(1) << 63;
+        MO_UINT64 const U64Maximum = UnsignedMaximumOf<MO_UINT64>();
+        MO_UINT64 const S64Maximum = SignedMaximumOf<MO_UINT64>();
+        MO_UINT64 const S64Minimum = SignedMinimumOf<MO_UINT64>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction64(
@@ -2809,39 +1868,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 64-bit accepts 0 - 0");
-
-        Test(
-            MO_FALSE,
-            3,
-            2,
-            MO_TRUE,
-            1,
-            "unsigned 64-bit accepts 3 - 2");
-
-        Test(
-            MO_FALSE,
-            U64Maximum,
-            0,
-            MO_TRUE,
-            U64Maximum,
-            "unsigned 64-bit accepts maximum - 0");
-
-        Test(
-            MO_FALSE,
-            U64Maximum,
-            U64Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 64-bit accepts maximum - maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction64(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -2850,63 +1884,13 @@ namespace
             MO_FALSE,
             0,
             "unsigned 64-bit rejects 0 - 1");
-
         Test(
             MO_FALSE,
-            1000000000000ull,
-            1000000000001ull,
-            MO_FALSE,
-            0,
-            "unsigned 64-bit rejects 1000000000000 - 1000000000001");
-
-        Test(
+            U64Maximum,
+            U64Maximum,
             MO_TRUE,
             0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts 0 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            0,
-            MO_TRUE,
-            1,
-            "signed 64-bit accepts 1 - 0");
-
-        Test(
-            MO_TRUE,
-            1,
-            1,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts 1 - 1");
-
-        Test(
-            MO_TRUE,
-            0,
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 64-bit accepts 0 - 1");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            0,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts maximum - 0");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            1,
-            MO_TRUE,
-            S64Maximum - 1,
-            "signed 64-bit accepts maximum - 1");
-
+            "unsigned 64-bit accepts maximum - maximum");
         Test(
             MO_TRUE,
             S64Maximum,
@@ -2914,47 +1898,6 @@ namespace
             MO_FALSE,
             0,
             "signed 64-bit rejects maximum - -1");
-
-        Test(
-            MO_TRUE,
-            0,
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 64-bit accepts 0 - -1");
-
-        Test(
-            MO_TRUE,
-            9000000000000000000ull,
-            Negative(223372036854775807ull),
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts 9000000000000000000 - -223372036854775807");
-
-        Test(
-            MO_TRUE,
-            9000000000000000000ull,
-            Negative(223372036854775808ull),
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects 9000000000000000000 - -223372036854775808");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            0,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts minimum - 0");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            Negative(1),
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            "signed 64-bit accepts minimum - -1");
-
         Test(
             MO_TRUE,
             S64Minimum,
@@ -2963,47 +1906,32 @@ namespace
             0,
             "signed 64-bit rejects minimum - 1");
 
-        Test(
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            1,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts -9223372036854775807 - 1");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT64 Left : FixedIntegerSamples<MO_UINT64>::Values)
+            {
+                for (MO_UINT64 Right : FixedIntegerSamples<MO_UINT64>::Values)
+                {
+                    MO_UINT64 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            2,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects -9223372036854775807 - 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 64-bit checked subtraction mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts -1 - -1");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            S64Minimum,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects maximum - minimum");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            S64Maximum,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects minimum - maximum");
-
-        std::printf("MoMileFixedIntegerCheckedSubtraction64Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedSubtraction64Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedMultiplication64Test()
@@ -3015,11 +1943,10 @@ namespace
             MO_BOOL Expected,
             MO_UINT64 ExpectedResult,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT64 const Sentinel =
-                static_cast<MO_UINT64>(0xA5A5A5A5A5A5A5A5ull);
-
+            MO_UINT64 const Sentinel = FixedIntegerTraits<MO_UINT64>::Sentinel;
             MO_UINT64 Result = Sentinel;
 
             MO_BOOL Actual = ::MoMileFixedIntegerCheckedMultiplication64(
@@ -3028,41 +1955,25 @@ namespace
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             if (Expected)
             {
-                ::Check(
-                    ExpectedResult == Result,
-                    Message,
-                    Location);
+                ::Check(ExpectedResult == Result, Message, Location);
             }
             else
             {
-                ::Check(
-                    Sentinel == Result,
-                    Message,
-                    Location);
+                ::Check(Sentinel == Result, Message, Location);
             }
         };
 
-        auto Negative = [](
-            MO_UINT64 Magnitude) -> MO_UINT64
+        auto Negative = [](MO_UINT64 Magnitude) -> MO_UINT64
         {
-            return static_cast<MO_UINT64>(0) - Magnitude;
+            return NegativeOf(Magnitude);
         };
 
-        MO_UINT64 const U64Maximum = static_cast<MO_UINT64>(
-            static_cast<MO_UINT64>(0) - static_cast<MO_UINT64>(1));
-
-        MO_UINT64 const S64Maximum =
-            (static_cast<MO_UINT64>(1) << 63) - 1;
-
-        MO_UINT64 const S64Minimum =
-            static_cast<MO_UINT64>(1) << 63;
+        MO_UINT64 const U64Maximum = UnsignedMaximumOf<MO_UINT64>();
+        MO_UINT64 const S64Minimum = SignedMinimumOf<MO_UINT64>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication64(
@@ -3070,31 +1981,14 @@ namespace
                 MO_FALSE,
                 0,
                 0),
-            "null Result is invalid");
-
-        Test(
-            MO_FALSE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "unsigned 64-bit accepts 0 * 0");
-
-        Test(
-            MO_FALSE,
-            0,
-            U64Maximum,
-            MO_TRUE,
-            0,
-            "unsigned 64-bit accepts 0 * maximum");
-
-        Test(
-            MO_FALSE,
-            1,
-            U64Maximum,
-            MO_TRUE,
-            U64Maximum,
-            "unsigned 64-bit accepts 1 * maximum");
+            "null Result is invalid (unsigned)");
+        ::Check(
+            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication64(
+                nullptr,
+                MO_TRUE,
+                0,
+                0),
+            "null Result is invalid (signed)");
 
         Test(
             MO_FALSE,
@@ -3103,7 +1997,6 @@ namespace
             MO_TRUE,
             U64Maximum,
             "unsigned 64-bit accepts (2^32 - 1) * (2^32 + 1)");
-
         Test(
             MO_FALSE,
             static_cast<MO_UINT64>(1) << 32,
@@ -3111,71 +2004,6 @@ namespace
             MO_FALSE,
             0,
             "unsigned 64-bit rejects 2^32 * 2^32");
-
-        Test(
-            MO_FALSE,
-            U64Maximum,
-            1,
-            MO_TRUE,
-            U64Maximum,
-            "unsigned 64-bit accepts maximum * 1");
-
-        Test(
-            MO_FALSE,
-            U64Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 64-bit rejects maximum * 2");
-
-        Test(
-            MO_FALSE,
-            static_cast<MO_UINT64>(1) << 63,
-            2,
-            MO_FALSE,
-            0,
-            "unsigned 64-bit rejects high-bit * 2");
-
-        Test(
-            MO_TRUE,
-            0,
-            0,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts 0 * 0");
-
-        Test(
-            MO_TRUE,
-            0,
-            S64Minimum,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts 0 * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S64Maximum,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts 1 * maximum");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            1,
-            MO_TRUE,
-            S64Maximum,
-            "signed 64-bit accepts maximum * 1");
-
-        Test(
-            MO_TRUE,
-            S64Maximum,
-            2,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects maximum * 2");
-
         Test(
             MO_TRUE,
             3037000499ull,
@@ -3183,7 +2011,6 @@ namespace
             MO_TRUE,
             9223372030926249001ull,
             "signed 64-bit accepts 3037000499 * 3037000499");
-
         Test(
             MO_TRUE,
             3037000500ull,
@@ -3191,39 +2018,6 @@ namespace
             MO_FALSE,
             0,
             "signed 64-bit rejects 3037000500 * 3037000500");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            1,
-            MO_TRUE,
-            Negative(1),
-            "signed 64-bit accepts -1 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            Negative(1),
-            MO_TRUE,
-            1,
-            "signed 64-bit accepts -1 * -1");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            1,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts minimum * 1");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            0,
-            MO_TRUE,
-            0,
-            "signed 64-bit accepts minimum * 0");
-
         Test(
             MO_TRUE,
             S64Minimum,
@@ -3232,104 +2026,70 @@ namespace
             0,
             "signed 64-bit rejects minimum * -1");
 
-        Test(
-            MO_TRUE,
-            Negative(static_cast<MO_UINT64>(1) << 62),
-            2,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts -2^62 * 2");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            for (MO_UINT64 Left : FixedIntegerSamples<MO_UINT64>::Values)
+            {
+                for (MO_UINT64 Right : FixedIntegerSamples<MO_UINT64>::Values)
+                {
+                    MO_UINT64 ExpectedResult = 0;
+                    MO_BOOL const Expected = ReferenceCheckedMultiplication(
+                        &ExpectedResult,
+                        Signed,
+                        Left,
+                        Right);
 
-        Test(
-            MO_TRUE,
-            Negative((static_cast<MO_UINT64>(1) << 62) + 1),
-            2,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects -(2^62 + 1) * 2");
+                    Test(
+                        Signed,
+                        Left,
+                        Right,
+                        Expected,
+                        ExpectedResult,
+                        "sampled 64-bit checked multiplication mismatch");
+                }
+            }
+        }
 
-        Test(
-            MO_TRUE,
-            Negative(static_cast<MO_UINT64>(1) << 32),
-            static_cast<MO_UINT64>(1) << 31,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts -2^32 * 2^31");
-
-        Test(
-            MO_TRUE,
-            Negative(static_cast<MO_UINT64>(1) << 32),
-            static_cast<MO_UINT64>(1) << 32,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects -2^32 * 2^32");
-
-        Test(
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            1,
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            "signed 64-bit accepts -9223372036854775807 * 1");
-
-        Test(
-            MO_TRUE,
-            Negative(9223372036854775807ull),
-            2,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects -9223372036854775807 * 2");
-
-        Test(
-            MO_TRUE,
-            S64Minimum,
-            S64Minimum,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects minimum * minimum");
-
-        Test(
-            MO_TRUE,
-            1,
-            S64Minimum,
-            MO_TRUE,
-            S64Minimum,
-            "signed 64-bit accepts 1 * minimum");
-
-        Test(
-            MO_TRUE,
-            Negative(1),
-            S64Minimum,
-            MO_FALSE,
-            0,
-            "signed 64-bit rejects -1 * minimum");
-
-        std::printf("MoMileFixedIntegerCheckedMultiplication64Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerCheckedMultiplication64Test passed.\n");
     }
 
     void MoMileFixedIntegerCheckedAdditionTest()
     {
-        MO_UINTN const UnsignedMaximum =
-            static_cast<MO_UINTN>(0) - static_cast<MO_UINTN>(1);
+        auto Test = [](
+            MO_BOOL Signed,
+            MO_UINTN Left,
+            MO_UINTN Right,
+            MO_BOOL Expected,
+            MO_UINTN ExpectedResult,
+            std::string_view Message = {},
+            std::source_location const& Location =
+            std::source_location::current())
+        {
+            MO_UINTN const Sentinel = FixedIntegerTraits<MO_UINTN>::Sentinel;
+            MO_UINTN Result = Sentinel;
 
-#if (MO_POINTER_SIZE == 8)
-        MO_UINTN const SignedMaximum =
-            (static_cast<MO_UINTN>(1ull) << 63) - 1;
-#elif (MO_POINTER_SIZE == 4)
-        MO_UINTN const SignedMaximum =
-            (static_cast<MO_UINTN>(1u) << 31) - 1;
-#elif (MO_POINTER_SIZE == 2)
-        MO_UINTN const SignedMaximum =
-            (static_cast<MO_UINTN>(1u) << 15) - 1;
-#elif (MO_POINTER_SIZE == 1)
-        MO_UINTN const SignedMaximum =
-            (static_cast<MO_UINTN>(1u) << 7) - 1;
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Tests] Unsupported platform."
-#endif
+            MO_BOOL Actual = ::MoMileFixedIntegerCheckedAddition(
+                &Result,
+                Signed,
+                Left,
+                Right);
 
-        MO_UINTN const Sentinel = static_cast<MO_UINTN>(0xA5);
-        MO_UINTN Result = Sentinel;
+            ::Check(Expected == Actual, Message, Location);
+
+            if (Expected)
+            {
+                ::Check(ExpectedResult == Result, Message, Location);
+            }
+            else
+            {
+                ::Check(Sentinel == Result, Message, Location);
+            }
+        };
+
+        MO_UINTN const UnsignedMaximum = UnsignedMaximumOf<MO_UINTN>();
+        MO_UINTN const SignedMaximum = SignedMaximumOf<MO_UINTN>();
+        MO_UINTN const SignedMinimum = SignedMinimumOf<MO_UINTN>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedAddition(
@@ -3339,77 +2099,136 @@ namespace
                 0),
             "native-width addition rejects null Result");
 
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedAddition(
-                &Result,
-                MO_FALSE,
-                1,
-                2),
+        Test(
+            MO_FALSE,
+            1,
+            2,
+            MO_TRUE,
+            3,
             "native-width unsigned addition accepts 1 + 2");
-        ::Check(
-            3 == Result,
-            "native-width unsigned addition returns 3");
-
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedAddition(
-                &Result,
-                MO_TRUE,
-                static_cast<MO_UINTN>(0) - 1,
-                1),
-            "native-width signed addition accepts -1 + 1");
-        ::Check(
-            0 == Result,
-            "native-width signed addition returns 0");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedAddition(
-                &Result,
-                MO_FALSE,
-                UnsignedMaximum,
-                1),
+        Test(
+            MO_FALSE,
+            UnsignedMaximum,
+            1,
+            MO_FALSE,
+            0,
             "native-width unsigned addition rejects maximum + 1");
-        ::Check(
-            Sentinel == Result,
-            "native-width addition keeps result on failure");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedAddition(
-                &Result,
-                MO_TRUE,
-                SignedMaximum,
-                1),
+        Test(
+            MO_TRUE,
+            NegativeOf<MO_UINTN>(1),
+            1,
+            MO_TRUE,
+            0,
+            "native-width signed addition accepts -1 + 1");
+        Test(
+            MO_TRUE,
+            SignedMaximum,
+            1,
+            MO_FALSE,
+            0,
             "native-width signed addition rejects maximum + 1");
-        ::Check(
-            Sentinel == Result,
-            "native-width signed addition keeps result on failure");
+        Test(
+            MO_TRUE,
+            SignedMinimum,
+            NegativeOf<MO_UINTN>(1),
+            MO_FALSE,
+            0,
+            "native-width signed addition rejects minimum + -1");
 
-        std::printf("MoMileFixedIntegerCheckedAdditionTest passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            if constexpr (sizeof(MO_UINTN) == 1)
+            {
+                for (unsigned int Left = 0; Left < 256u; ++Left)
+                {
+                    for (unsigned int Right = 0; Right < 256u; ++Right)
+                    {
+                        MO_UINTN const LeftValue =
+                            static_cast<MO_UINTN>(Left);
+                        MO_UINTN const RightValue =
+                            static_cast<MO_UINTN>(Right);
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected = ReferenceCheckedAddition(
+                            &ExpectedResult,
+                            Signed,
+                            LeftValue,
+                            RightValue);
+
+                        Test(
+                            Signed,
+                            LeftValue,
+                            RightValue,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked addition mismatch");
+                    }
+                }
+            }
+            else
+            {
+                for (MO_UINTN Left : FixedIntegerSamples<MO_UINTN>::Values)
+                {
+                    for (MO_UINTN Right :
+                    FixedIntegerSamples<MO_UINTN>::Values)
+                    {
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected = ReferenceCheckedAddition(
+                            &ExpectedResult,
+                            Signed,
+                            Left,
+                            Right);
+
+                        Test(
+                            Signed,
+                            Left,
+                            Right,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked addition mismatch");
+                    }
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedAdditionTest passed.\n");
     }
 
     void MoMileFixedIntegerCheckedSubtractionTest()
     {
-#if (MO_POINTER_SIZE == 8)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1ull) << 63;
-#elif (MO_POINTER_SIZE == 4)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 31;
-#elif (MO_POINTER_SIZE == 2)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 15;
-#elif (MO_POINTER_SIZE == 1)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 7;
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Tests] Unsupported platform."
-#endif
+        auto Test = [](
+            MO_BOOL Signed,
+            MO_UINTN Left,
+            MO_UINTN Right,
+            MO_BOOL Expected,
+            MO_UINTN ExpectedResult,
+            std::string_view Message = {},
+            std::source_location const& Location =
+            std::source_location::current())
+        {
+            MO_UINTN const Sentinel = FixedIntegerTraits<MO_UINTN>::Sentinel;
+            MO_UINTN Result = Sentinel;
 
-        MO_UINTN const Sentinel = static_cast<MO_UINTN>(0xA5);
-        MO_UINTN Result = Sentinel;
+            MO_BOOL Actual = ::MoMileFixedIntegerCheckedSubtraction(
+                &Result,
+                Signed,
+                Left,
+                Right);
+
+            ::Check(Expected == Actual, Message, Location);
+
+            if (Expected)
+            {
+                ::Check(ExpectedResult == Result, Message, Location);
+            }
+            else
+            {
+                ::Check(Sentinel == Result, Message, Location);
+            }
+        };
+
+        MO_UINTN const SignedMaximum = SignedMaximumOf<MO_UINTN>();
+        MO_UINTN const SignedMinimum = SignedMinimumOf<MO_UINTN>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction(
@@ -3419,80 +2238,136 @@ namespace
                 0),
             "native-width subtraction rejects null Result");
 
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedSubtraction(
-                &Result,
-                MO_FALSE,
-                3,
-                2),
+        Test(
+            MO_FALSE,
+            3,
+            2,
+            MO_TRUE,
+            1,
             "native-width unsigned subtraction accepts 3 - 2");
-        ::Check(
-            1 == Result,
-            "native-width unsigned subtraction returns 1");
-
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedSubtraction(
-                &Result,
-                MO_TRUE,
-                static_cast<MO_UINTN>(0) - 1,
-                static_cast<MO_UINTN>(0) - 1),
-            "native-width signed subtraction accepts -1 - -1");
-        ::Check(
-            0 == Result,
-            "native-width signed subtraction returns 0");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction(
-                &Result,
-                MO_FALSE,
-                0,
-                1),
+        Test(
+            MO_FALSE,
+            0,
+            1,
+            MO_FALSE,
+            0,
             "native-width unsigned subtraction rejects 0 - 1");
-        ::Check(
-            Sentinel == Result,
-            "native-width subtraction keeps result on failure");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedSubtraction(
-                &Result,
-                MO_TRUE,
-                SignedMinimum,
-                1),
+        Test(
+            MO_TRUE,
+            NegativeOf<MO_UINTN>(1),
+            NegativeOf<MO_UINTN>(1),
+            MO_TRUE,
+            0,
+            "native-width signed subtraction accepts -1 - -1");
+        Test(
+            MO_TRUE,
+            SignedMinimum,
+            1,
+            MO_FALSE,
+            0,
             "native-width signed subtraction rejects minimum - 1");
-        ::Check(
-            Sentinel == Result,
-            "native-width signed subtraction keeps result on failure");
+        Test(
+            MO_TRUE,
+            SignedMaximum,
+            NegativeOf<MO_UINTN>(1),
+            MO_FALSE,
+            0,
+            "native-width signed subtraction rejects maximum - -1");
 
-        std::printf("MoMileFixedIntegerCheckedSubtractionTest passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            if constexpr (sizeof(MO_UINTN) == 1)
+            {
+                for (unsigned int Left = 0; Left < 256u; ++Left)
+                {
+                    for (unsigned int Right = 0; Right < 256u; ++Right)
+                    {
+                        MO_UINTN const LeftValue =
+                            static_cast<MO_UINTN>(Left);
+                        MO_UINTN const RightValue =
+                            static_cast<MO_UINTN>(Right);
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                            &ExpectedResult,
+                            Signed,
+                            LeftValue,
+                            RightValue);
+
+                        Test(
+                            Signed,
+                            LeftValue,
+                            RightValue,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked subtraction mismatch");
+                    }
+                }
+            }
+            else
+            {
+                for (MO_UINTN Left : FixedIntegerSamples<MO_UINTN>::Values)
+                {
+                    for (MO_UINTN Right :
+                    FixedIntegerSamples<MO_UINTN>::Values)
+                    {
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected = ReferenceCheckedSubtraction(
+                            &ExpectedResult,
+                            Signed,
+                            Left,
+                            Right);
+
+                        Test(
+                            Signed,
+                            Left,
+                            Right,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked subtraction mismatch");
+                    }
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedSubtractionTest passed.\n");
     }
 
     void MoMileFixedIntegerCheckedMultiplicationTest()
     {
-        MO_UINTN const UnsignedMaximum =
-            static_cast<MO_UINTN>(0) - static_cast<MO_UINTN>(1);
+        auto Test = [](
+            MO_BOOL Signed,
+            MO_UINTN Left,
+            MO_UINTN Right,
+            MO_BOOL Expected,
+            MO_UINTN ExpectedResult,
+            std::string_view Message = {},
+            std::source_location const& Location =
+            std::source_location::current())
+        {
+            MO_UINTN const Sentinel = FixedIntegerTraits<MO_UINTN>::Sentinel;
+            MO_UINTN Result = Sentinel;
 
-#if (MO_POINTER_SIZE == 8)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1ull) << 63;
-#elif (MO_POINTER_SIZE == 4)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 31;
-#elif (MO_POINTER_SIZE == 2)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 15;
-#elif (MO_POINTER_SIZE == 1)
-        MO_UINTN const SignedMinimum =
-            static_cast<MO_UINTN>(1u) << 7;
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Tests] Unsupported platform."
-#endif
+            MO_BOOL Actual = ::MoMileFixedIntegerCheckedMultiplication(
+                &Result,
+                Signed,
+                Left,
+                Right);
 
-        MO_UINTN const Sentinel = static_cast<MO_UINTN>(0xA5);
-        MO_UINTN Result = Sentinel;
+            ::Check(Expected == Actual, Message, Location);
+
+            if (Expected)
+            {
+                ::Check(ExpectedResult == Result, Message, Location);
+            }
+            else
+            {
+                ::Check(Sentinel == Result, Message, Location);
+            }
+        };
+
+        MO_UINTN const UnsignedMaximum = UnsignedMaximumOf<MO_UINTN>();
+        MO_UINTN const SignedMinimum = SignedMinimumOf<MO_UINTN>();
 
         ::Check(
             MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication(
@@ -3502,535 +2377,492 @@ namespace
                 0),
             "native-width multiplication rejects null Result");
 
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedMultiplication(
-                &Result,
-                MO_FALSE,
-                3,
-                7),
+        Test(
+            MO_FALSE,
+            3,
+            7,
+            MO_TRUE,
+            21,
             "native-width unsigned multiplication accepts 3 * 7");
-        ::Check(
-            21 == Result,
-            "native-width unsigned multiplication returns 21");
-
-        Result = Sentinel;
-        ::Check(
-            MO_TRUE == ::MoMileFixedIntegerCheckedMultiplication(
-                &Result,
-                MO_TRUE,
-                static_cast<MO_UINTN>(0) - 1,
-                1),
-            "native-width signed multiplication accepts -1 * 1");
-        ::Check(
-            (static_cast<MO_UINTN>(0) - 1) == Result,
-            "native-width signed multiplication returns -1");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication(
-                &Result,
-                MO_FALSE,
-                UnsignedMaximum,
-                2),
+        Test(
+            MO_FALSE,
+            UnsignedMaximum,
+            2,
+            MO_FALSE,
+            0,
             "native-width unsigned multiplication rejects maximum * 2");
-        ::Check(
-            Sentinel == Result,
-            "native-width multiplication keeps result on failure");
-
-        Result = Sentinel;
-        ::Check(
-            MO_FALSE == ::MoMileFixedIntegerCheckedMultiplication(
-                &Result,
-                MO_TRUE,
-                SignedMinimum,
-                static_cast<MO_UINTN>(0) - 1),
+        Test(
+            MO_TRUE,
+            NegativeOf<MO_UINTN>(1),
+            1,
+            MO_TRUE,
+            NegativeOf<MO_UINTN>(1),
+            "native-width signed multiplication accepts -1 * 1");
+        Test(
+            MO_TRUE,
+            SignedMinimum,
+            NegativeOf<MO_UINTN>(1),
+            MO_FALSE,
+            0,
             "native-width signed multiplication rejects minimum * -1");
-        ::Check(
-            Sentinel == Result,
-            "native-width signed multiplication keeps result on failure");
 
-        std::printf("MoMileFixedIntegerCheckedMultiplicationTest passed.\n");
+        for (MO_BOOL Signed : SignedModes)
+        {
+            if constexpr (sizeof(MO_UINTN) == 1)
+            {
+                for (unsigned int Left = 0; Left < 256u; ++Left)
+                {
+                    for (unsigned int Right = 0; Right < 256u; ++Right)
+                    {
+                        MO_UINTN const LeftValue =
+                            static_cast<MO_UINTN>(Left);
+                        MO_UINTN const RightValue =
+                            static_cast<MO_UINTN>(Right);
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected =
+                            ReferenceCheckedMultiplication(
+                                &ExpectedResult,
+                                Signed,
+                                LeftValue,
+                                RightValue);
+
+                        Test(
+                            Signed,
+                            LeftValue,
+                            RightValue,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked multiplication mismatch");
+                    }
+                }
+            }
+            else
+            {
+                for (MO_UINTN Left : FixedIntegerSamples<MO_UINTN>::Values)
+                {
+                    for (MO_UINTN Right :
+                    FixedIntegerSamples<MO_UINTN>::Values)
+                    {
+                        MO_UINTN ExpectedResult = 0;
+                        MO_BOOL const Expected =
+                            ReferenceCheckedMultiplication(
+                                &ExpectedResult,
+                                Signed,
+                                Left,
+                                Right);
+
+                        Test(
+                            Signed,
+                            Left,
+                            Right,
+                            Expected,
+                            ExpectedResult,
+                            "native-width checked multiplication mismatch");
+                    }
+                }
+            }
+        }
+
+        std::printf(
+            "MoMileFixedIntegerCheckedMultiplicationTest passed.\n");
     }
 
     void MoMileFixedIntegerReadWrite8Test()
     {
+        for (unsigned int Value = 0; Value < 256u; ++Value)
         {
-            MO_UINT8 Buffer[1] =
+            MO_UINT8 Buffer[3] =
             {
-                static_cast<MO_UINT8>(0xA5)
-            };
-
-            ::Check(
-                static_cast<MO_UINT8>(0xA5) ==
-                ::MoMileFixedIntegerRead8(Buffer),
-                "Read8 reads one byte");
-        }
-
-        {
-            MO_UINT8 Buffer[1] =
-            {
-                static_cast<MO_UINT8>(0xA5)
+                static_cast<MO_UINT8>(0xC3u),
+                static_cast<MO_UINT8>(0xA5u),
+                static_cast<MO_UINT8>(0x3Cu)
             };
 
             ::MoMileFixedIntegerWrite8(
-                Buffer,
-                static_cast<MO_UINT8>(0x5A));
+                Buffer + 1,
+                static_cast<MO_UINT8>(Value));
 
             ::Check(
-                static_cast<MO_UINT8>(0x5A) == Buffer[0],
-                "Write8 writes one byte");
+                static_cast<MO_UINT8>(0xC3u) == Buffer[0],
+                "Write8 preserves leading guard byte");
+            ::Check(
+                static_cast<MO_UINT8>(Value) == Buffer[1],
+                "Write8 writes target byte");
+            ::Check(
+                static_cast<MO_UINT8>(0x3Cu) == Buffer[2],
+                "Write8 preserves trailing guard byte");
+            ::Check(
+                static_cast<MO_UINT8>(Value) ==
+                ::MoMileFixedIntegerRead8(Buffer + 1),
+                "Read8 reads written byte");
         }
 
-        std::printf("MoMileFixedIntegerReadWrite8Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerReadWrite8Test passed.\n");
     }
 
     void MoMileFixedIntegerReadWrite16Test()
     {
+        auto Verify = [](
+            MO_UINT16 Value,
+            MO_UINT8 HighByte,
+            MO_UINT8 LowByte,
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 Buffer[2] =
+            for (unsigned int Offset = 1u; Offset <= 4u; ++Offset)
             {
-                static_cast<MO_UINT8>(0x12),
-                static_cast<MO_UINT8>(0x34)
-            };
+                MO_UINT8 Buffer[8] = {};
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0xA5u);
+                }
 
-            ::Check(
-                static_cast<MO_UINT16>(0x1234) ==
-                ::MoMileFixedIntegerReadBigEndian16(Buffer),
-                "ReadBigEndian16 reads big-endian bytes");
-        }
+                ::MoMileFixedIntegerWriteBigEndian16(Buffer + Offset, Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset - 1u],
+                    "WriteBigEndian16 leading guard",
+                    Location);
+                ::Check(
+                    HighByte == Buffer[Offset + 0u],
+                    "WriteBigEndian16 byte 0",
+                    Location);
+                ::Check(
+                    LowByte == Buffer[Offset + 1u],
+                    "WriteBigEndian16 byte 1",
+                    Location);
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset + 2u],
+                    "WriteBigEndian16 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadBigEndian16(
+                        Buffer + Offset),
+                    "ReadBigEndian16 round-trip",
+                    Location);
 
-        {
-            MO_UINT8 Buffer[2] =
-            {
-                static_cast<MO_UINT8>(0x34),
-                static_cast<MO_UINT8>(0x12)
-            };
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0x5Au);
+                }
 
-            ::Check(
-                static_cast<MO_UINT16>(0x1234) ==
-                ::MoMileFixedIntegerReadLittleEndian16(Buffer),
-                "ReadLittleEndian16 reads little-endian bytes");
-        }
+                ::MoMileFixedIntegerWriteLittleEndian16(
+                    Buffer + Offset,
+                    Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset - 1u],
+                    "WriteLittleEndian16 leading guard",
+                    Location);
+                ::Check(
+                    LowByte == Buffer[Offset + 0u],
+                    "WriteLittleEndian16 byte 0",
+                    Location);
+                ::Check(
+                    HighByte == Buffer[Offset + 1u],
+                    "WriteLittleEndian16 byte 1",
+                    Location);
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset + 2u],
+                    "WriteLittleEndian16 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadLittleEndian16(
+                        Buffer + Offset),
+                    "ReadLittleEndian16 round-trip",
+                    Location);
+            }
+        };
 
-        {
-            MO_UINT8 Buffer[2] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
+        Verify(static_cast<MO_UINT16>(0x0000u), 0x00u, 0x00u);
+        Verify(static_cast<MO_UINT16>(0x1234u), 0x12u, 0x34u);
+        Verify(static_cast<MO_UINT16>(0x8001u), 0x80u, 0x01u);
+        Verify(static_cast<MO_UINT16>(0xFFFFu), 0xFFu, 0xFFu);
 
-            ::MoMileFixedIntegerWriteBigEndian16(
-                Buffer,
-                static_cast<MO_UINT16>(0x1234));
-
-            ::Check(
-                static_cast<MO_UINT8>(0x12) == Buffer[0],
-                "WriteBigEndian16 writes high byte");
-            ::Check(
-                static_cast<MO_UINT8>(0x34) == Buffer[1],
-                "WriteBigEndian16 writes low byte");
-        }
-
-        {
-            MO_UINT8 Buffer[2] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
-
-            ::MoMileFixedIntegerWriteLittleEndian16(
-                Buffer,
-                static_cast<MO_UINT16>(0x1234));
-
-            ::Check(
-                static_cast<MO_UINT8>(0x34) == Buffer[0],
-                "WriteLittleEndian16 writes low byte");
-            ::Check(
-                static_cast<MO_UINT8>(0x12) == Buffer[1],
-                "WriteLittleEndian16 writes high byte");
-        }
-
-        std::printf("MoMileFixedIntegerReadWrite16Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerReadWrite16Test passed.\n");
     }
 
     void MoMileFixedIntegerReadWrite32Test()
     {
+        auto Verify = [](
+            MO_UINT32 Value,
+            MO_UINT8 Byte0,
+            MO_UINT8 Byte1,
+            MO_UINT8 Byte2,
+            MO_UINT8 Byte3,
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 Buffer[4] =
+            for (unsigned int Offset = 1u; Offset <= 5u; ++Offset)
             {
-                static_cast<MO_UINT8>(0x12),
-                static_cast<MO_UINT8>(0x34),
-                static_cast<MO_UINT8>(0x56),
-                static_cast<MO_UINT8>(0x78)
-            };
+                MO_UINT8 Buffer[12] = {};
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0xA5u);
+                }
 
-            ::Check(
-                static_cast<MO_UINT32>(0x12345678u) ==
-                ::MoMileFixedIntegerReadBigEndian32(Buffer),
-                "ReadBigEndian32 reads big-endian bytes");
-        }
+                ::MoMileFixedIntegerWriteBigEndian32(Buffer + Offset, Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset - 1u],
+                    "WriteBigEndian32 leading guard",
+                    Location);
+                ::Check(
+                    Byte0 == Buffer[Offset + 0u],
+                    "WriteBigEndian32 byte 0",
+                    Location);
+                ::Check(
+                    Byte1 == Buffer[Offset + 1u],
+                    "WriteBigEndian32 byte 1",
+                    Location);
+                ::Check(
+                    Byte2 == Buffer[Offset + 2u],
+                    "WriteBigEndian32 byte 2",
+                    Location);
+                ::Check(
+                    Byte3 == Buffer[Offset + 3u],
+                    "WriteBigEndian32 byte 3",
+                    Location);
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset + 4u],
+                    "WriteBigEndian32 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadBigEndian32(
+                        Buffer + Offset),
+                    "ReadBigEndian32 round-trip",
+                    Location);
 
-        {
-            MO_UINT8 Buffer[4] =
-            {
-                static_cast<MO_UINT8>(0x78),
-                static_cast<MO_UINT8>(0x56),
-                static_cast<MO_UINT8>(0x34),
-                static_cast<MO_UINT8>(0x12)
-            };
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0x5Au);
+                }
 
-            ::Check(
-                static_cast<MO_UINT32>(0x12345678u) ==
-                ::MoMileFixedIntegerReadLittleEndian32(Buffer),
-                "ReadLittleEndian32 reads little-endian bytes");
-        }
+                ::MoMileFixedIntegerWriteLittleEndian32(
+                    Buffer + Offset,
+                    Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset - 1u],
+                    "WriteLittleEndian32 leading guard",
+                    Location);
+                ::Check(
+                    Byte3 == Buffer[Offset + 0u],
+                    "WriteLittleEndian32 byte 0",
+                    Location);
+                ::Check(
+                    Byte2 == Buffer[Offset + 1u],
+                    "WriteLittleEndian32 byte 1",
+                    Location);
+                ::Check(
+                    Byte1 == Buffer[Offset + 2u],
+                    "WriteLittleEndian32 byte 2",
+                    Location);
+                ::Check(
+                    Byte0 == Buffer[Offset + 3u],
+                    "WriteLittleEndian32 byte 3",
+                    Location);
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset + 4u],
+                    "WriteLittleEndian32 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadLittleEndian32(
+                        Buffer + Offset),
+                    "ReadLittleEndian32 round-trip",
+                    Location);
+            }
+        };
 
-        {
-            MO_UINT8 Buffer[4] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
+        Verify(0x00000000u, 0x00u, 0x00u, 0x00u, 0x00u);
+        Verify(0x12345678u, 0x12u, 0x34u, 0x56u, 0x78u);
+        Verify(0x80000001u, 0x80u, 0x00u, 0x00u, 0x01u);
+        Verify(0xFFFFFFFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
 
-            ::MoMileFixedIntegerWriteBigEndian32(
-                Buffer,
-                static_cast<MO_UINT32>(0x12345678u));
-
-            ::Check(
-                static_cast<MO_UINT8>(0x12) == Buffer[0],
-                "WriteBigEndian32 writes byte 0");
-            ::Check(
-                static_cast<MO_UINT8>(0x34) == Buffer[1],
-                "WriteBigEndian32 writes byte 1");
-            ::Check(
-                static_cast<MO_UINT8>(0x56) == Buffer[2],
-                "WriteBigEndian32 writes byte 2");
-            ::Check(
-                static_cast<MO_UINT8>(0x78) == Buffer[3],
-                "WriteBigEndian32 writes byte 3");
-        }
-
-        {
-            MO_UINT8 Buffer[4] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
-
-            ::MoMileFixedIntegerWriteLittleEndian32(
-                Buffer,
-                static_cast<MO_UINT32>(0x12345678u));
-
-            ::Check(
-                static_cast<MO_UINT8>(0x78) == Buffer[0],
-                "WriteLittleEndian32 writes byte 0");
-            ::Check(
-                static_cast<MO_UINT8>(0x56) == Buffer[1],
-                "WriteLittleEndian32 writes byte 1");
-            ::Check(
-                static_cast<MO_UINT8>(0x34) == Buffer[2],
-                "WriteLittleEndian32 writes byte 2");
-            ::Check(
-                static_cast<MO_UINT8>(0x12) == Buffer[3],
-                "WriteLittleEndian32 writes byte 3");
-        }
-
-        std::printf("MoMileFixedIntegerReadWrite32Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerReadWrite32Test passed.\n");
     }
 
     void MoMileFixedIntegerReadWrite64Test()
     {
+        auto Verify = [](
+            MO_UINT64 Value,
+            MO_UINT8 const (&BigEndianBytes)[8],
+            std::source_location const& Location =
+            std::source_location::current())
         {
-            MO_UINT8 Buffer[8] =
+            for (unsigned int Offset = 1u; Offset <= 9u; ++Offset)
             {
-                static_cast<MO_UINT8>(0x01),
-                static_cast<MO_UINT8>(0x23),
-                static_cast<MO_UINT8>(0x45),
-                static_cast<MO_UINT8>(0x67),
-                static_cast<MO_UINT8>(0x89),
-                static_cast<MO_UINT8>(0xAB),
-                static_cast<MO_UINT8>(0xCD),
-                static_cast<MO_UINT8>(0xEF)
-            };
+                MO_UINT8 Buffer[20] = {};
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0xA5u);
+                }
 
-            ::Check(
-                static_cast<MO_UINT64>(0x0123456789ABCDEFull) ==
-                ::MoMileFixedIntegerReadBigEndian64(Buffer),
-                "ReadBigEndian64 reads big-endian bytes");
-        }
+                ::MoMileFixedIntegerWriteBigEndian64(Buffer + Offset, Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset - 1u],
+                    "WriteBigEndian64 leading guard",
+                    Location);
+                for (unsigned int Index = 0; Index < 8u; ++Index)
+                {
+                    ::Check(
+                        BigEndianBytes[Index] == Buffer[Offset + Index],
+                        "WriteBigEndian64 byte mismatch",
+                        Location);
+                }
+                ::Check(
+                    static_cast<MO_UINT8>(0xA5u) == Buffer[Offset + 8u],
+                    "WriteBigEndian64 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadBigEndian64(
+                        Buffer + Offset),
+                    "ReadBigEndian64 round-trip",
+                    Location);
 
+                for (MO_UINT8& Byte : Buffer)
+                {
+                    Byte = static_cast<MO_UINT8>(0x5Au);
+                }
+
+                ::MoMileFixedIntegerWriteLittleEndian64(
+                    Buffer + Offset,
+                    Value);
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset - 1u],
+                    "WriteLittleEndian64 leading guard",
+                    Location);
+                for (unsigned int Index = 0; Index < 8u; ++Index)
+                {
+                    ::Check(
+                        BigEndianBytes[7u - Index] == Buffer[Offset + Index],
+                        "WriteLittleEndian64 byte mismatch",
+                        Location);
+                }
+                ::Check(
+                    static_cast<MO_UINT8>(0x5Au) == Buffer[Offset + 8u],
+                    "WriteLittleEndian64 trailing guard",
+                    Location);
+                ::Check(
+                    Value == ::MoMileFixedIntegerReadLittleEndian64(
+                        Buffer + Offset),
+                    "ReadLittleEndian64 round-trip",
+                    Location);
+            }
+        };
+
+        MO_UINT8 const ZeroBytes[8] =
         {
-            MO_UINT8 Buffer[8] =
-            {
-                static_cast<MO_UINT8>(0xEF),
-                static_cast<MO_UINT8>(0xCD),
-                static_cast<MO_UINT8>(0xAB),
-                static_cast<MO_UINT8>(0x89),
-                static_cast<MO_UINT8>(0x67),
-                static_cast<MO_UINT8>(0x45),
-                static_cast<MO_UINT8>(0x23),
-                static_cast<MO_UINT8>(0x01)
-            };
-
-            ::Check(
-                static_cast<MO_UINT64>(0x0123456789ABCDEFull) ==
-                ::MoMileFixedIntegerReadLittleEndian64(Buffer),
-                "ReadLittleEndian64 reads little-endian bytes");
-        }
-
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+        };
+        MO_UINT8 const PatternBytes[8] =
         {
-            MO_UINT8 Buffer[8] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
-
-            ::MoMileFixedIntegerWriteBigEndian64(
-                Buffer,
-                static_cast<MO_UINT64>(0x0123456789ABCDEFull));
-
-            ::Check(static_cast<MO_UINT8>(0x01) == Buffer[0],
-                "WriteBigEndian64 writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x23) == Buffer[1],
-                "WriteBigEndian64 writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0x45) == Buffer[2],
-                "WriteBigEndian64 writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x67) == Buffer[3],
-                "WriteBigEndian64 writes byte 3");
-            ::Check(static_cast<MO_UINT8>(0x89) == Buffer[4],
-                "WriteBigEndian64 writes byte 4");
-            ::Check(static_cast<MO_UINT8>(0xAB) == Buffer[5],
-                "WriteBigEndian64 writes byte 5");
-            ::Check(static_cast<MO_UINT8>(0xCD) == Buffer[6],
-                "WriteBigEndian64 writes byte 6");
-            ::Check(static_cast<MO_UINT8>(0xEF) == Buffer[7],
-                "WriteBigEndian64 writes byte 7");
-        }
-
+            0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xABu, 0xCDu, 0xEFu
+        };
+        MO_UINT8 const EdgeBytes[8] =
         {
-            MO_UINT8 Buffer[8] =
-            {
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5),
-                static_cast<MO_UINT8>(0xA5)
-            };
+            0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u
+        };
+        MO_UINT8 const MaxBytes[8] =
+        {
+            0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu
+        };
 
-            ::MoMileFixedIntegerWriteLittleEndian64(
-                Buffer,
-                static_cast<MO_UINT64>(0x0123456789ABCDEFull));
+        Verify(0x0000000000000000ull, ZeroBytes);
+        Verify(0x0123456789ABCDEFull, PatternBytes);
+        Verify(0x8000000000000001ull, EdgeBytes);
+        Verify(0xFFFFFFFFFFFFFFFFull, MaxBytes);
 
-            ::Check(static_cast<MO_UINT8>(0xEF) == Buffer[0],
-                "WriteLittleEndian64 writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0xCD) == Buffer[1],
-                "WriteLittleEndian64 writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0xAB) == Buffer[2],
-                "WriteLittleEndian64 writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x89) == Buffer[3],
-                "WriteLittleEndian64 writes byte 3");
-            ::Check(static_cast<MO_UINT8>(0x67) == Buffer[4],
-                "WriteLittleEndian64 writes byte 4");
-            ::Check(static_cast<MO_UINT8>(0x45) == Buffer[5],
-                "WriteLittleEndian64 writes byte 5");
-            ::Check(static_cast<MO_UINT8>(0x23) == Buffer[6],
-                "WriteLittleEndian64 writes byte 6");
-            ::Check(static_cast<MO_UINT8>(0x01) == Buffer[7],
-                "WriteLittleEndian64 writes byte 7");
-        }
-
-        std::printf("MoMileFixedIntegerReadWrite64Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerReadWrite64Test passed.\n");
     }
 
     void MoMileFixedIntegerReadWriteTest()
     {
 #if (MO_POINTER_SIZE == 8)
-
         MO_UINTN const Value =
             static_cast<MO_UINTN>(0x0123456789ABCDEFull);
-
+        MO_UINT8 const ExpectedBigEndian[MO_POINTER_SIZE] =
         {
-            MO_UINT8 Buffer[8] = {};
-
-            ::MoMileFixedIntegerWriteBigEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x01) == Buffer[0],
-                "WriteBigEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x23) == Buffer[1],
-                "WriteBigEndian native writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0x45) == Buffer[2],
-                "WriteBigEndian native writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x67) == Buffer[3],
-                "WriteBigEndian native writes byte 3");
-            ::Check(static_cast<MO_UINT8>(0x89) == Buffer[4],
-                "WriteBigEndian native writes byte 4");
-            ::Check(static_cast<MO_UINT8>(0xAB) == Buffer[5],
-                "WriteBigEndian native writes byte 5");
-            ::Check(static_cast<MO_UINT8>(0xCD) == Buffer[6],
-                "WriteBigEndian native writes byte 6");
-            ::Check(static_cast<MO_UINT8>(0xEF) == Buffer[7],
-                "WriteBigEndian native writes byte 7");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadBigEndian(Buffer),
-                "ReadBigEndian native reads written value");
-        }
-
-        {
-            MO_UINT8 Buffer[8] = {};
-
-            ::MoMileFixedIntegerWriteLittleEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0xEF) == Buffer[0],
-                "WriteLittleEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0xCD) == Buffer[1],
-                "WriteLittleEndian native writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0xAB) == Buffer[2],
-                "WriteLittleEndian native writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x89) == Buffer[3],
-                "WriteLittleEndian native writes byte 3");
-            ::Check(static_cast<MO_UINT8>(0x67) == Buffer[4],
-                "WriteLittleEndian native writes byte 4");
-            ::Check(static_cast<MO_UINT8>(0x45) == Buffer[5],
-                "WriteLittleEndian native writes byte 5");
-            ::Check(static_cast<MO_UINT8>(0x23) == Buffer[6],
-                "WriteLittleEndian native writes byte 6");
-            ::Check(static_cast<MO_UINT8>(0x01) == Buffer[7],
-                "WriteLittleEndian native writes byte 7");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadLittleEndian(Buffer),
-                "ReadLittleEndian native reads written value");
-        }
-
+            0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xABu, 0xCDu, 0xEFu
+        };
 #elif (MO_POINTER_SIZE == 4)
-
         MO_UINTN const Value =
             static_cast<MO_UINTN>(0x12345678u);
-
+        MO_UINT8 const ExpectedBigEndian[MO_POINTER_SIZE] =
         {
-            MO_UINT8 Buffer[4] = {};
-
-            ::MoMileFixedIntegerWriteBigEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x12) == Buffer[0],
-                "WriteBigEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x34) == Buffer[1],
-                "WriteBigEndian native writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0x56) == Buffer[2],
-                "WriteBigEndian native writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x78) == Buffer[3],
-                "WriteBigEndian native writes byte 3");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadBigEndian(Buffer),
-                "ReadBigEndian native reads written value");
-        }
-
-        {
-            MO_UINT8 Buffer[4] = {};
-
-            ::MoMileFixedIntegerWriteLittleEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x78) == Buffer[0],
-                "WriteLittleEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x56) == Buffer[1],
-                "WriteLittleEndian native writes byte 1");
-            ::Check(static_cast<MO_UINT8>(0x34) == Buffer[2],
-                "WriteLittleEndian native writes byte 2");
-            ::Check(static_cast<MO_UINT8>(0x12) == Buffer[3],
-                "WriteLittleEndian native writes byte 3");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadLittleEndian(Buffer),
-                "ReadLittleEndian native reads written value");
-        }
-
+            0x12u, 0x34u, 0x56u, 0x78u
+        };
 #elif (MO_POINTER_SIZE == 2)
-
         MO_UINTN const Value =
             static_cast<MO_UINTN>(0x1234u);
-
+        MO_UINT8 const ExpectedBigEndian[MO_POINTER_SIZE] =
         {
-            MO_UINT8 Buffer[2] = {};
-
-            ::MoMileFixedIntegerWriteBigEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x12) == Buffer[0],
-                "WriteBigEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x34) == Buffer[1],
-                "WriteBigEndian native writes byte 1");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadBigEndian(Buffer),
-                "ReadBigEndian native reads written value");
-        }
-
-        {
-            MO_UINT8 Buffer[2] = {};
-
-            ::MoMileFixedIntegerWriteLittleEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x34) == Buffer[0],
-                "WriteLittleEndian native writes byte 0");
-            ::Check(static_cast<MO_UINT8>(0x12) == Buffer[1],
-                "WriteLittleEndian native writes byte 1");
-
-            ::Check(
-                Value == ::MoMileFixedIntegerReadLittleEndian(Buffer),
-                "ReadLittleEndian native reads written value");
-        }
-
+            0x12u, 0x34u
+        };
 #elif (MO_POINTER_SIZE == 1)
-
         MO_UINTN const Value =
             static_cast<MO_UINTN>(0x5Au);
-
+        MO_UINT8 const ExpectedBigEndian[MO_POINTER_SIZE] =
         {
-            MO_UINT8 Buffer[1] = {};
+            0x5Au
+        };
+#else
+#error "[Mile.Mobility.Utilities.FixedInteger.Tests] Unsupported platform."
+#endif
 
-            ::MoMileFixedIntegerWriteBigEndian(Buffer, Value);
+        for (unsigned int Offset = 1u; Offset <= 9u; ++Offset)
+        {
+            MO_UINT8 Buffer[20] = {};
+            for (MO_UINT8& Byte : Buffer)
+            {
+                Byte = static_cast<MO_UINT8>(0xC3u);
+            }
 
-            ::Check(static_cast<MO_UINT8>(0x5A) == Buffer[0],
-                "WriteBigEndian native writes byte 0");
-
+            ::MoMileFixedIntegerWriteBigEndian(Buffer + Offset, Value);
             ::Check(
-                Value == ::MoMileFixedIntegerReadBigEndian(Buffer),
+                static_cast<MO_UINT8>(0xC3u) == Buffer[Offset - 1u],
+                "WriteBigEndian native preserves leading guard");
+            for (unsigned int Index = 0; Index < MO_POINTER_SIZE; ++Index)
+            {
+                ::Check(
+                    ExpectedBigEndian[Index] == Buffer[Offset + Index],
+                    "WriteBigEndian native byte mismatch");
+            }
+            ::Check(
+                static_cast<MO_UINT8>(0xC3u) ==
+                Buffer[Offset + MO_POINTER_SIZE],
+                "WriteBigEndian native preserves trailing guard");
+            ::Check(
+                Value == ::MoMileFixedIntegerReadBigEndian(Buffer + Offset),
                 "ReadBigEndian native reads written value");
-        }
 
-        {
-            MO_UINT8 Buffer[1] = {};
+            for (MO_UINT8& Byte : Buffer)
+            {
+                Byte = static_cast<MO_UINT8>(0x3Cu);
+            }
 
-            ::MoMileFixedIntegerWriteLittleEndian(Buffer, Value);
-
-            ::Check(static_cast<MO_UINT8>(0x5A) == Buffer[0],
-                "WriteLittleEndian native writes byte 0");
-
+            ::MoMileFixedIntegerWriteLittleEndian(Buffer + Offset, Value);
             ::Check(
-                Value == ::MoMileFixedIntegerReadLittleEndian(Buffer),
+                static_cast<MO_UINT8>(0x3Cu) == Buffer[Offset - 1u],
+                "WriteLittleEndian native preserves leading guard");
+            for (unsigned int Index = 0; Index < MO_POINTER_SIZE; ++Index)
+            {
+                ::Check(
+                    ExpectedBigEndian[MO_POINTER_SIZE - 1u - Index] ==
+                    Buffer[Offset + Index],
+                    "WriteLittleEndian native byte mismatch");
+            }
+            ::Check(
+                static_cast<MO_UINT8>(0x3Cu) ==
+                Buffer[Offset + MO_POINTER_SIZE],
+                "WriteLittleEndian native preserves trailing guard");
+            ::Check(
+                Value == ::MoMileFixedIntegerReadLittleEndian(Buffer + Offset),
                 "ReadLittleEndian native reads written value");
         }
 
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Test] Unsupported platform."
-#endif
-
-        std::printf("MoMileFixedIntegerReadWriteTest passed.\n");
+        std::printf(
+            "MoMileFixedIntegerReadWriteTest passed.\n");
     }
 
     void MoMileFixedIntegerSequenceCompare8Test()
@@ -4040,16 +2872,14 @@ namespace
             MO_UINT8 Right,
             MO_INT8 Expected,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
             MO_INT8 Actual = ::MoMileFixedIntegerSequenceCompare8(
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             MO_INT8 Reverse = ::MoMileFixedIntegerSequenceCompare8(
                 Right,
@@ -4058,7 +2888,7 @@ namespace
             MO_UINT8 const Difference =
                 static_cast<MO_UINT8>(Left - Right);
 
-            if (Difference == static_cast<MO_UINT8>(0x80))
+            if (Difference == static_cast<MO_UINT8>(0x80u))
             {
                 ::Check(
                     static_cast<MO_INT8>(-128) == Reverse,
@@ -4074,165 +2904,38 @@ namespace
             }
         };
 
-        Test(
-            0,
-            0,
-            0,
-            "sequence compare 8 accepts equal zero");
-
-        Test(
-            5,
-            3,
-            2,
-            "sequence compare 8 returns positive distance");
-
-        Test(
-            3,
-            5,
-            -2,
-            "sequence compare 8 returns negative distance");
-
-        Test(
-            0,
-            255,
-            1,
-            "sequence compare 8 handles forward wrap");
-
-        Test(
-            255,
-            0,
-            -1,
-            "sequence compare 8 handles backward wrap");
-
-        Test(
-            127,
-            0,
-            127,
-            "sequence compare 8 accepts maximum positive distance");
-
-        Test(
-            0,
-            127,
-            -127,
-            "sequence compare 8 accepts maximum negative distance");
-
+        Test(0, 0, 0, "sequence compare 8 accepts equal zero");
+        Test(0, 255, 1, "sequence compare 8 handles forward wrap");
+        Test(255, 0, -1, "sequence compare 8 handles backward wrap");
+        Test(127, 0, 127, "sequence compare 8 accepts max positive");
+        Test(0, 127, -127, "sequence compare 8 accepts max negative");
         Test(
             128,
             0,
             static_cast<MO_INT8>(-128),
-            "sequence compare 8 returns ambiguous half-range distance");
-
-        Test(
-            0,
-            128,
-            static_cast<MO_INT8>(-128),
-            "sequence compare 8 returns ambiguous reverse half-range distance");
-
+            "sequence compare 8 returns half-range distance");
         Test(
             129,
             0,
             static_cast<MO_INT8>(-127),
             "sequence compare 8 maps half-range plus one to -127");
 
-        Test(
-            0,
-            129,
-            127,
-            "sequence compare 8 maps reverse half-range plus one to 127");
-
-        Test(
-            128,
-            1,
-            127,
-            "sequence compare 8 maps half-range minus one to 127");
-
-        Test(
-            1,
-            128,
-            static_cast<MO_INT8>(-127),
-            "sequence compare 8 maps reverse half-range minus one to -127");
-
-        Test(
-            255,
-            127,
-            static_cast<MO_INT8>(-128),
-            "sequence compare 8 returns shifted half-range distance");
-
-        Test(
-            127,
-            255,
-            static_cast<MO_INT8>(-128),
-            "sequence compare 8 returns shifted reverse half-range distance");
-
-        Test(
-            200,
-            100,
-            100,
-            "sequence compare 8 returns positive non-wrapping distance");
-
-        Test(
-            100,
-            200,
-            -100,
-            "sequence compare 8 returns negative wrapping distance");
-
-        for (int Left = 0; Left < 256; ++Left)
+        for (unsigned int Left = 0; Left < 256u; ++Left)
         {
-            for (int Right = 0; Right < 256; ++Right)
+            for (unsigned int Right = 0; Right < 256u; ++Right)
             {
                 MO_UINT8 const LeftValue = static_cast<MO_UINT8>(Left);
                 MO_UINT8 const RightValue = static_cast<MO_UINT8>(Right);
-
-                MO_UINT8 const Difference =
-                    static_cast<MO_UINT8>(LeftValue - RightValue);
-
-                MO_INT8 Expected = 0;
-
-                if (Difference <= static_cast<MO_UINT8>(127))
-                {
-                    Expected = static_cast<MO_INT8>(Difference);
-                }
-                else if (Difference == static_cast<MO_UINT8>(0x80))
-                {
-                    Expected = static_cast<MO_INT8>(-128);
-                }
-                else
-                {
-                    MO_UINT8 const Magnitude =
-                        static_cast<MO_UINT8>(0 - Difference);
-
-                    Expected = static_cast<MO_INT8>(
-                        -static_cast<MO_INT8>(Magnitude));
-                }
-
-                MO_INT8 const Actual = ::MoMileFixedIntegerSequenceCompare8(
+                Test(
                     LeftValue,
-                    RightValue);
-
-                ::Check(
-                    Expected == Actual,
-                    "sequence compare 8 exhaustive result mismatch");
-
-                MO_INT8 const Reverse = ::MoMileFixedIntegerSequenceCompare8(
                     RightValue,
-                    LeftValue);
-
-                if (Difference == static_cast<MO_UINT8>(0x80))
-                {
-                    ::Check(
-                        static_cast<MO_INT8>(-128) == Reverse,
-                        "sequence compare 8 exhaustive reverse half-range mismatch");
-                }
-                else
-                {
-                    ::Check(
-                        Actual == static_cast<MO_INT8>(-Reverse),
-                        "sequence compare 8 exhaustive antisymmetry mismatch");
-                }
+                    ReferenceSequenceCompare(LeftValue, RightValue),
+                    "sequence compare 8 exhaustive mismatch");
             }
         }
 
-        std::printf("MoMileFixedIntegerSequenceCompare8Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerSequenceCompare8Test passed.\n");
     }
 
     void MoMileFixedIntegerSequenceCompare16Test()
@@ -4242,16 +2945,14 @@ namespace
             MO_UINT16 Right,
             MO_INT16 Expected,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
             MO_INT16 Actual = ::MoMileFixedIntegerSequenceCompare16(
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             MO_INT16 Reverse = ::MoMileFixedIntegerSequenceCompare16(
                 Right,
@@ -4276,109 +2977,36 @@ namespace
             }
         };
 
-        Test(
-            0,
-            0,
-            0,
-            "sequence compare 16 accepts equal zero");
-
-        Test(
-            5,
-            3,
-            2,
-            "sequence compare 16 returns positive distance");
-
-        Test(
-            3,
-            5,
-            -2,
-            "sequence compare 16 returns negative distance");
-
-        Test(
-            0,
-            65535,
-            1,
-            "sequence compare 16 handles forward wrap");
-
-        Test(
-            65535,
-            0,
-            -1,
-            "sequence compare 16 handles backward wrap");
-
-        Test(
-            32767,
-            0,
-            32767,
-            "sequence compare 16 accepts maximum positive distance");
-
-        Test(
-            0,
-            32767,
-            -32767,
-            "sequence compare 16 accepts maximum negative distance");
-
+        Test(0, 0, 0, "sequence compare 16 accepts equal zero");
+        Test(0, 65535, 1, "sequence compare 16 handles forward wrap");
+        Test(65535, 0, -1, "sequence compare 16 handles backward wrap");
+        Test(32767, 0, 32767, "sequence compare 16 accepts max positive");
+        Test(0, 32767, -32767, "sequence compare 16 accepts max negative");
         Test(
             32768,
             0,
             static_cast<MO_INT16>(-32768),
-            "sequence compare 16 returns ambiguous half-range distance");
-
-        Test(
-            0,
-            32768,
-            static_cast<MO_INT16>(-32768),
-            "sequence compare 16 returns ambiguous reverse half-range distance");
-
+            "sequence compare 16 returns half-range distance");
         Test(
             32769,
             0,
             static_cast<MO_INT16>(-32767),
             "sequence compare 16 maps half-range plus one to -32767");
 
-        Test(
-            0,
-            32769,
-            32767,
-            "sequence compare 16 maps reverse half-range plus one to 32767");
+        for (MO_UINT16 Left : FixedIntegerSamples<MO_UINT16>::Values)
+        {
+            for (MO_UINT16 Right : FixedIntegerSamples<MO_UINT16>::Values)
+            {
+                Test(
+                    Left,
+                    Right,
+                    ReferenceSequenceCompare(Left, Right),
+                    "sequence compare 16 sampled mismatch");
+            }
+        }
 
-        Test(
-            32768,
-            1,
-            32767,
-            "sequence compare 16 maps half-range minus one to 32767");
-
-        Test(
-            1,
-            32768,
-            static_cast<MO_INT16>(-32767),
-            "sequence compare 16 maps reverse half-range minus one to -32767");
-
-        Test(
-            65535,
-            32767,
-            static_cast<MO_INT16>(-32768),
-            "sequence compare 16 returns shifted half-range distance");
-
-        Test(
-            32767,
-            65535,
-            static_cast<MO_INT16>(-32768),
-            "sequence compare 16 returns shifted reverse half-range distance");
-
-        Test(
-            40000,
-            10000,
-            30000,
-            "sequence compare 16 returns positive non-wrapping distance");
-
-        Test(
-            10000,
-            40000,
-            -30000,
-            "sequence compare 16 returns negative wrapping distance");
-
-        std::printf("MoMileFixedIntegerSequenceCompare16Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerSequenceCompare16Test passed.\n");
     }
 
     void MoMileFixedIntegerSequenceCompare32Test()
@@ -4388,16 +3016,14 @@ namespace
             MO_UINT32 Right,
             MO_INT32 Expected,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
             MO_INT32 Actual = ::MoMileFixedIntegerSequenceCompare32(
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             MO_INT32 Reverse = ::MoMileFixedIntegerSequenceCompare32(
                 Right,
@@ -4409,123 +3035,55 @@ namespace
             if (Difference == static_cast<MO_UINT32>(0x80000000u))
             {
                 ::Check(
-                    static_cast<MO_INT32>(static_cast<MO_UINT32>(0x80000000u)) ==
-                    Reverse,
+                    static_cast<MO_INT32>(
+                        static_cast<MO_UINT32>(0x80000000u)) == Reverse,
                     Message,
                     Location);
             }
             else
             {
-                ::Check(
-                    Actual == -Reverse,
-                    Message,
-                    Location);
+                ::Check(Actual == -Reverse, Message, Location);
             }
         };
 
-        Test(
-            0,
-            0,
-            0,
-            "sequence compare 32 accepts equal zero");
-
-        Test(
-            5,
-            3,
-            2,
-            "sequence compare 32 returns positive distance");
-
-        Test(
-            3,
-            5,
-            -2,
-            "sequence compare 32 returns negative distance");
-
-        Test(
-            0,
-            0xFFFFFFFFu,
-            1,
-            "sequence compare 32 handles forward wrap");
-
-        Test(
-            0xFFFFFFFFu,
-            0,
-            -1,
-            "sequence compare 32 handles backward wrap");
-
+        Test(0, 0, 0, "sequence compare 32 accepts equal zero");
+        Test(0, 0xFFFFFFFFu, 1, "sequence compare 32 handles forward wrap");
+        Test(0xFFFFFFFFu, 0, -1, "sequence compare 32 handles backward wrap");
         Test(
             0x7FFFFFFFu,
             0,
             0x7FFFFFFF,
-            "sequence compare 32 accepts maximum positive distance");
-
+            "sequence compare 32 accepts max positive");
         Test(
             0,
             0x7FFFFFFFu,
             -2147483647,
-            "sequence compare 32 accepts maximum negative distance");
-
+            "sequence compare 32 accepts max negative");
         Test(
             0x80000000u,
             0,
             static_cast<MO_INT32>(static_cast<MO_UINT32>(0x80000000u)),
-            "sequence compare 32 returns ambiguous half-range distance");
-
-        Test(
-            0,
-            0x80000000u,
-            static_cast<MO_INT32>(static_cast<MO_UINT32>(0x80000000u)),
-            "sequence compare 32 returns ambiguous reverse half-range distance");
-
+            "sequence compare 32 returns half-range distance");
         Test(
             0x80000001u,
             0,
             -2147483647,
             "sequence compare 32 maps half-range plus one to -2147483647");
 
-        Test(
-            0,
-            0x80000001u,
-            2147483647,
-            "sequence compare 32 maps reverse half-range plus one to 2147483647");
+        for (MO_UINT32 Left : FixedIntegerSamples<MO_UINT32>::Values)
+        {
+            for (MO_UINT32 Right : FixedIntegerSamples<MO_UINT32>::Values)
+            {
+                Test(
+                    Left,
+                    Right,
+                    ReferenceSequenceCompare(Left, Right),
+                    "sequence compare 32 sampled mismatch");
+            }
+        }
 
-        Test(
-            0x80000000u,
-            1,
-            2147483647,
-            "sequence compare 32 maps half-range minus one to 2147483647");
-
-        Test(
-            1,
-            0x80000000u,
-            -2147483647,
-            "sequence compare 32 maps reverse half-range minus one to -2147483647");
-
-        Test(
-            0xFFFFFFFFu,
-            0x7FFFFFFFu,
-            static_cast<MO_INT32>(static_cast<MO_UINT32>(0x80000000u)),
-            "sequence compare 32 returns shifted half-range distance");
-
-        Test(
-            0x7FFFFFFFu,
-            0xFFFFFFFFu,
-            static_cast<MO_INT32>(static_cast<MO_UINT32>(0x80000000u)),
-            "sequence compare 32 returns shifted reverse half-range distance");
-
-        Test(
-            3000000000u,
-            1000000000u,
-            2000000000,
-            "sequence compare 32 returns positive non-wrapping distance");
-
-        Test(
-            1000000000u,
-            3000000000u,
-            -2000000000,
-            "sequence compare 32 returns negative wrapping distance");
-
-        std::printf("MoMileFixedIntegerSequenceCompare32Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerSequenceCompare32Test passed.\n");
     }
 
     void MoMileFixedIntegerSequenceCompare64Test()
@@ -4535,16 +3093,14 @@ namespace
             MO_UINT64 Right,
             MO_INT64 Expected,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
             MO_INT64 Actual = ::MoMileFixedIntegerSequenceCompare64(
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             MO_INT64 Reverse = ::MoMileFixedIntegerSequenceCompare64(
                 Right,
@@ -4564,116 +3120,57 @@ namespace
             }
             else
             {
-                ::Check(
-                    Actual == -Reverse,
-                    Message,
-                    Location);
+                ::Check(Actual == -Reverse, Message, Location);
             }
         };
 
-        Test(
-            0,
-            0,
-            0,
-            "sequence compare 64 accepts equal zero");
-
-        Test(
-            5,
-            3,
-            2,
-            "sequence compare 64 returns positive distance");
-
-        Test(
-            3,
-            5,
-            -2,
-            "sequence compare 64 returns negative distance");
-
+        Test(0, 0, 0, "sequence compare 64 accepts equal zero");
         Test(
             0,
             0xFFFFFFFFFFFFFFFFull,
             1,
             "sequence compare 64 handles forward wrap");
-
         Test(
             0xFFFFFFFFFFFFFFFFull,
             0,
             -1,
             "sequence compare 64 handles backward wrap");
-
         Test(
             0x7FFFFFFFFFFFFFFFull,
             0,
             0x7FFFFFFFFFFFFFFFll,
-            "sequence compare 64 accepts maximum positive distance");
-
+            "sequence compare 64 accepts max positive");
         Test(
             0,
             0x7FFFFFFFFFFFFFFFull,
             -0x7FFFFFFFFFFFFFFFll,
-            "sequence compare 64 accepts maximum negative distance");
-
+            "sequence compare 64 accepts max negative");
         Test(
             0x8000000000000000ull,
             0,
-            static_cast<MO_INT64>(static_cast<MO_UINT64>(0x8000000000000000ull)),
-            "sequence compare 64 returns ambiguous half-range distance");
-
-        Test(
-            0,
-            0x8000000000000000ull,
-            static_cast<MO_INT64>(static_cast<MO_UINT64>(0x8000000000000000ull)),
-            "sequence compare 64 returns ambiguous reverse half-range distance");
-
+            static_cast<MO_INT64>(
+                static_cast<MO_UINT64>(0x8000000000000000ull)),
+            "sequence compare 64 returns half-range distance");
         Test(
             0x8000000000000001ull,
             0,
             -9223372036854775807ll,
-            "sequence compare 64 maps half-range plus one to -9223372036854775807");
+            "sequence compare 64 maps half-range plus one to negative");
 
-        Test(
-            0,
-            0x8000000000000001ull,
-            9223372036854775807ll,
-            "sequence compare 64 maps reverse half-range plus one to 9223372036854775807");
+        for (MO_UINT64 Left : FixedIntegerSamples<MO_UINT64>::Values)
+        {
+            for (MO_UINT64 Right : FixedIntegerSamples<MO_UINT64>::Values)
+            {
+                Test(
+                    Left,
+                    Right,
+                    ReferenceSequenceCompare(Left, Right),
+                    "sequence compare 64 sampled mismatch");
+            }
+        }
 
-        Test(
-            0x8000000000000000ull,
-            1,
-            9223372036854775807ll,
-            "sequence compare 64 maps half-range minus one to 9223372036854775807");
-
-        Test(
-            1,
-            0x8000000000000000ull,
-            -9223372036854775807ll,
-            "sequence compare 64 maps reverse half-range minus one to -9223372036854775807");
-
-        Test(
-            0xFFFFFFFFFFFFFFFFull,
-            0x7FFFFFFFFFFFFFFFull,
-            static_cast<MO_INT64>(static_cast<MO_UINT64>(0x8000000000000000ull)),
-            "sequence compare 64 returns shifted half-range distance");
-
-        Test(
-            0x7FFFFFFFFFFFFFFFull,
-            0xFFFFFFFFFFFFFFFFull,
-            static_cast<MO_INT64>(static_cast<MO_UINT64>(0x8000000000000000ull)),
-            "sequence compare 64 returns shifted reverse half-range distance");
-
-        Test(
-            9000000000000000000ull,
-            7000000000000000000ull,
-            2000000000000000000ll,
-            "sequence compare 64 returns positive non-wrapping distance");
-
-        Test(
-            7000000000000000000ull,
-            9000000000000000000ull,
-            -2000000000000000000ll,
-            "sequence compare 64 returns negative wrapping distance");
-
-        std::printf("MoMileFixedIntegerSequenceCompare64Test passed.\n");
+        std::printf(
+            "MoMileFixedIntegerSequenceCompare64Test passed.\n");
     }
 
     void MoMileFixedIntegerSequenceCompareTest()
@@ -4683,16 +3180,14 @@ namespace
             MO_UINTN Right,
             MO_INTN Expected,
             std::string_view Message = {},
-            std::source_location const& Location = std::source_location::current())
+            std::source_location const& Location =
+            std::source_location::current())
         {
             MO_INTN Actual = ::MoMileFixedIntegerSequenceCompare(
                 Left,
                 Right);
 
-            ::Check(
-                Expected == Actual,
-                Message,
-                Location);
+            ::Check(Expected == Actual, Message, Location);
 
             MO_INTN Reverse = ::MoMileFixedIntegerSequenceCompare(
                 Right,
@@ -4701,22 +3196,9 @@ namespace
             MO_UINTN const Difference =
                 static_cast<MO_UINTN>(Left - Right);
 
-#if (MO_POINTER_SIZE == 8)
-            if (Difference == static_cast<MO_UINTN>(0x8000000000000000ull))
-#elif (MO_POINTER_SIZE == 4)
-            if (Difference == static_cast<MO_UINTN>(0x80000000u))
-#elif (MO_POINTER_SIZE == 2)
-            if (Difference == static_cast<MO_UINTN>(0x8000u))
-#elif (MO_POINTER_SIZE == 1)
-            if (Difference == static_cast<MO_UINTN>(0x80u))
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Test] Unsupported platform."
-#endif
+            if (Difference == SignBitOf<MO_UINTN>())
             {
-                ::Check(
-                    Expected == Reverse,
-                    Message,
-                    Location);
+                ::Check(Expected == Reverse, Message, Location);
             }
             else
             {
@@ -4724,214 +3206,42 @@ namespace
                     Actual == static_cast<MO_INTN>(-Reverse),
                     Message,
                     Location);
-                    }
+            }
         };
 
-#if (MO_POINTER_SIZE == 8)
+        if constexpr (sizeof(MO_UINTN) == 1)
+        {
+            for (unsigned int Left = 0; Left < 256u; ++Left)
+            {
+                for (unsigned int Right = 0; Right < 256u; ++Right)
+                {
+                    MO_UINTN const LeftValue = static_cast<MO_UINTN>(Left);
+                    MO_UINTN const RightValue = static_cast<MO_UINTN>(Right);
+                    Test(
+                        LeftValue,
+                        RightValue,
+                        ReferenceSequenceCompare(LeftValue, RightValue),
+                        "native sequence compare mismatch");
+                }
+            }
+        }
+        else
+        {
+            for (MO_UINTN Left : FixedIntegerSamples<MO_UINTN>::Values)
+            {
+                for (MO_UINTN Right : FixedIntegerSamples<MO_UINTN>::Values)
+                {
+                    Test(
+                        Left,
+                        Right,
+                        ReferenceSequenceCompare(Left, Right),
+                        "native sequence compare mismatch");
+                }
+            }
+        }
 
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0),
-            "native sequence compare accepts equal zero");
-
-        Test(
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_INTN>(2),
-            "native sequence compare returns positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_INTN>(-2),
-            "native sequence compare returns negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0xFFFFFFFFFFFFFFFFull),
-            static_cast<MO_INTN>(1),
-            "native sequence compare handles forward wrap");
-
-        Test(
-            static_cast<MO_UINTN>(0x7FFFFFFFFFFFFFFFull),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0x7FFFFFFFFFFFFFFFll),
-            "native sequence compare accepts maximum positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0x7FFFFFFFFFFFFFFFull),
-            static_cast<MO_INTN>(-0x7FFFFFFFFFFFFFFFll),
-            "native sequence compare accepts maximum negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x8000000000000000ull),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(static_cast<MO_UINT64>(0x8000000000000000ull)),
-            "native sequence compare returns ambiguous half-range distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x8000000000000001ull),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(-9223372036854775807ll),
-            "native sequence compare maps half-range plus one to negative");
-
-#elif (MO_POINTER_SIZE == 4)
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0),
-            "native sequence compare accepts equal zero");
-
-        Test(
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_INTN>(2),
-            "native sequence compare returns positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_INTN>(-2),
-            "native sequence compare returns negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0xFFFFFFFFu),
-            static_cast<MO_INTN>(1),
-            "native sequence compare handles forward wrap");
-
-        Test(
-            static_cast<MO_UINTN>(0x7FFFFFFFu),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0x7FFFFFFF),
-            "native sequence compare accepts maximum positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0x7FFFFFFFu),
-            static_cast<MO_INTN>(-2147483647),
-            "native sequence compare accepts maximum negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x80000000u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(static_cast<MO_UINT32>(0x80000000u)),
-            "native sequence compare returns ambiguous half-range distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x80000001u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(-2147483647),
-            "native sequence compare maps half-range plus one to negative");
-
-#elif (MO_POINTER_SIZE == 2)
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0),
-            "native sequence compare accepts equal zero");
-
-        Test(
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_INTN>(2),
-            "native sequence compare returns positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_INTN>(-2),
-            "native sequence compare returns negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0xFFFFu),
-            static_cast<MO_INTN>(1),
-            "native sequence compare handles forward wrap");
-
-        Test(
-            static_cast<MO_UINTN>(0x7FFFu),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0x7FFF),
-            "native sequence compare accepts maximum positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0x7FFFu),
-            static_cast<MO_INTN>(-32767),
-            "native sequence compare accepts maximum negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x8000u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(static_cast<MO_UINT16>(0x8000u)),
-            "native sequence compare returns ambiguous half-range distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x8001u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(-32767),
-            "native sequence compare maps half-range plus one to negative");
-
-#elif (MO_POINTER_SIZE == 1)
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0),
-            "native sequence compare accepts equal zero");
-
-        Test(
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_INTN>(2),
-            "native sequence compare returns positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(3),
-            static_cast<MO_UINTN>(5),
-            static_cast<MO_INTN>(-2),
-            "native sequence compare returns negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0xFFu),
-            static_cast<MO_INTN>(1),
-            "native sequence compare handles forward wrap");
-
-        Test(
-            static_cast<MO_UINTN>(0x7Fu),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(0x7F),
-            "native sequence compare accepts maximum positive distance");
-
-        Test(
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_UINTN>(0x7Fu),
-            static_cast<MO_INTN>(-127),
-            "native sequence compare accepts maximum negative distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x80u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(static_cast<MO_UINT8>(0x80u)),
-            "native sequence compare returns ambiguous half-range distance");
-
-        Test(
-            static_cast<MO_UINTN>(0x81u),
-            static_cast<MO_UINTN>(0),
-            static_cast<MO_INTN>(-127),
-            "native sequence compare maps half-range plus one to negative");
-
-#else
-#error "[Mile.Mobility.Utilities.FixedInteger.Test] Unsupported platform."
-#endif
-
-        std::printf("MoMileFixedIntegerSequenceCompareTest passed.\n");
+        std::printf(
+            "MoMileFixedIntegerSequenceCompareTest passed.\n");
     }
 }
 
