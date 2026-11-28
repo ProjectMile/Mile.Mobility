@@ -12,6 +12,7 @@
 
 #include <Mile.Mobility.Portable.Types.h>
 #include <Mile.Mobility.Utilities.FixedInteger.h>
+#include <Mile.Mobility.Utilities.MemoryAccess.h>
 
 #include <Mile.Project.Version.h>
 
@@ -24,6 +25,7 @@
 
 MO_EXTERN_C MO_VOID MoMilePortableTypesTests();
 MO_EXTERN_C MO_VOID MoMileFixedIntegerTests();
+MO_EXTERN_C MO_VOID MoMileMemoryAccessTests();
 
 int main()
 {
@@ -37,6 +39,9 @@ int main()
     std::printf("\n");
 
     ::MoMileFixedIntegerTests();
+    std::printf("\n");
+
+    ::MoMileMemoryAccessTests();
     std::printf("\n");
 
     std::printf("All Mile.Mobility Tests executed.\n");
