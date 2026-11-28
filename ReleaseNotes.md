@@ -1,5 +1,21 @@
 ﻿# Mile.Mobility Release Notes
 
+**Mile.Mobility 1.1.755.0**
+
+- Improve the behavior of MO_GET_ALIGNED_SIZE. (Thanks to gemini-4-carbon high @
+  GitHub Copilot from Visual Studio 2026.)
+- Improve the behavior of MO_VARIABLE_ARGUMENT_READ. (Thanks to gemini-4-carbon
+  high @ GitHub Copilot from Visual Studio 2026.)
+- Fix the comment format for Mile.Mobility.Utilities.FixedInteger.h and
+  Mile.Mobility.Utilities.MemoryAccess.h. (Thanks to gemini-4-carbon high @
+  GitHub Copilot from Visual Studio 2026.)
+- Rewrite the Mile.Mobility.Utilities.FixedInteger.Tests. (Thanks to
+  gemini-4-carbon high @ GitHub Copilot from Visual Studio 2026.)
+- Introduce Mile.Mobility.Portable.Types.Tests. (Thanks to gemini-4-carbon high
+  @ GitHub Copilot from Visual Studio 2026.)
+- Introduce Mile.Mobility.Utilities.MemoryAccess.Tests. (Thanks to
+  gemini-4-carbon high @ GitHub Copilot from Visual Studio 2026.)
+
 **Mile.Mobility 1.1.753.0**
 
 - Fix comment formats.
