@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+MO_EXTERN_C MO_VOID MoMilePortableTypesTests();
 MO_EXTERN_C MO_VOID MoMileFixedIntegerTests();
 
 int main()
@@ -32,9 +33,13 @@ int main()
         "(c) Kenji Mouri. All rights reserved.\n"
         "\n");
 
-    ::MoMileFixedIntegerTests();
+    ::MoMilePortableTypesTests();
+    std::printf("\n");
 
-    std::printf("\nAll Mile.Mobility Tests executed.\n");
+    ::MoMileFixedIntegerTests();
+    std::printf("\n");
+
+    std::printf("All Mile.Mobility Tests executed.\n");
 
     std::getchar();
 

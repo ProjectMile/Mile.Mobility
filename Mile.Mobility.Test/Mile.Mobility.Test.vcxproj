@@ -38,6 +38,7 @@
   <ItemGroup>
     <ClCompile Include="..\Mile.Mobility\Mile.Mobility.Utilities.FixedInteger.c" />
     <ClCompile Include="..\Mile.Mobility\Mile.Mobility.Utilities.MemoryAccess.c" />
+    <ClCompile Include="Mile.Mobility.Portable.Types.Tests.cpp" />
     <ClCompile Include="Mile.Mobility.Test.cpp" />
     <ClCompile Include="Mile.Mobility.Utilities.FixedInteger.Tests.cpp" />
   </ItemGroup>

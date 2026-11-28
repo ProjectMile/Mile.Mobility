@@ -9,6 +9,7 @@
     <ClCompile Include="..\Mile.Mobility\Mile.Mobility.Utilities.MemoryAccess.c">
       <Filter>Mile.Mobility</Filter>
     </ClCompile>
+    <ClCompile Include="Mile.Mobility.Portable.Types.Tests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Mile.Mobility">
