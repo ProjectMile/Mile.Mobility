@@ -480,7 +480,7 @@ typedef struct _MO_GUID
 
 #ifndef MO_GET_ALIGNED_SIZE
 #define MO_GET_ALIGNED_SIZE(Size, Alignment) \
-    (((Size) + (Alignment) - 1) & ~((Alignment) - 1))
+    ((Size) + (((Alignment) - (Size)) & ((Alignment) - 1U)))
 #endif /* !MO_GET_ALIGNED_SIZE */
 
 #ifndef MO_GET_VARIABLE_ADDRESS
